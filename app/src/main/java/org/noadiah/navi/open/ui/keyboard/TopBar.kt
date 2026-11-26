@@ -1,0 +1,1406 @@
+package org.noadiah.navi.open.ui.keyboard
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
+import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.KeyboardHide
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import org.noadiah.navi.open.R
+import org.noadiah.navi.open.core.Candidate
+import org.noadiah.navi.open.core.CandidateKind
+import org.noadiah.navi.open.core.ClipboardHistoryStore
+import org.noadiah.navi.open.core.NaviI18n
+import org.noadiah.navi.open.core.NaviSettingsKey
+import org.noadiah.navi.open.core.NaviSettingsStore
+import org.noadiah.navi.open.core.ReverseLookupBlock
+import org.noadiah.navi.open.core.ScriptOutput
+import org.noadiah.navi.open.core.ToolbarPanel
+import org.noadiah.navi.open.core.codePointLen
+import org.noadiah.navi.open.core.toCodePointStrings
+import org.noadiah.navi.open.ui.NaviFonts
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * 鍵盤頂欄：空閒時顯示工具列（左 4 顆固定寬度圖標 + Spacer + 右側收起鍵盤），組字時顯示候選詞，上屏後顯示聯想詞與語義 Emoji。
+ */
+@Composable
+fun TopBar(
+    model: KeyboardViewModel,
+    modifier: Modifier = Modifier
+) {
+    val theme = currentNaviKeyboardTheme()
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(theme.topBarHeight)
+            .padding(horizontal = theme.horizontalPadding),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        when {
+            model.showsKaomoji -> PredictionTopBarContent(model = model, theme = theme)
+            model.englishMode -> ToolbarTopBarContent(model = model, theme = theme)
+            model.isComposing -> ComposingTopBarContent(model = model, theme = theme)
+            model.candidates.isNotEmpty() && (model.activePanel == null || model.isMandarinReverseLookup) ->
+                PredictionTopBarContent(model = model, theme = theme)
+            else -> ToolbarTopBarContent(model = model, theme = theme)
+        }
+    }
+}
+
+@Composable
+private fun ComposingTopBarContent(
+    model: KeyboardViewModel,
+    theme: NaviKeyboardTheme
+) {
+    Row(
+        modifier = Modifier.fillMaxSize(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.Center
+        ) {
+            if (model.showsPreeditInBar) {
+                PreeditView(
+                    selectedText = model.preeditSelectedText,
+                    readingText = model.preeditReading,
+                    theme = theme,
+                    modifier = Modifier.padding(start = 8.dp)
+                )
+            }
+            CandidateStrip(
+                model = model,
+                highlightsPrimary = true
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(22.dp)
+                .background(theme.separatorColor)
+        )
+
+        CandidateExpandButton(
+            isExpanded = model.isCandidatePanelExpanded,
+            script = model.uiScript,
+            theme = theme,
+            onClick = { model.toggleCandidatePanel() }
+        )
+    }
+}
+
+@Composable
+private fun PredictionTopBarContent(
+    model: KeyboardViewModel,
+    theme: NaviKeyboardTheme
+) {
+    Row(
+        modifier = Modifier.fillMaxSize(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(36.dp)
+                .fillMaxHeight()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = ripple(bounded = false, radius = 18.dp, color = theme.primaryTextColor),
+                    onClick = { model.dismissPredictions() }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                contentDescription = NaviI18n.text("返回工具列", model.uiScript),
+                tint = theme.secondaryTextColor,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(22.dp)
+                .background(theme.separatorColor)
+        )
+
+        Box(modifier = Modifier.weight(1f)) {
+            CandidateStrip(
+                model = model,
+                highlightsPrimary = false
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(22.dp)
+                .background(theme.separatorColor)
+        )
+
+        CandidateExpandButton(
+            isExpanded = model.isCandidatePanelExpanded,
+            script = model.uiScript,
+            theme = theme,
+            onClick = { model.toggleCandidatePanel() }
+        )
+    }
+}
+
+@Composable
+private fun ToolbarTopBarContent(
+    model: KeyboardViewModel,
+    theme: NaviKeyboardTheme
+) {
+    val clipActive = model.activePanel == ToolbarPanel.CLIPBOARD
+    val dictActive = model.activePanel == ToolbarPanel.DICTIONARY
+    Row(
+        modifier = Modifier.fillMaxSize(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ToolbarIcon(
+            icon = Icons.Outlined.Settings,
+            iconSize = 20.dp,
+            label = NaviI18n.text("設定", model.uiScript),
+            theme = theme,
+            onClick = {
+                model.feedback.uiTap()
+                NaviSettingsStore.defaults.setBoolean(NaviSettingsKey.openSettingsRequested, true)
+                model.onOpenSettings?.invoke()
+            }
+        )
+        ToolbarIcon(
+            text = when {
+                model.englishMode -> "A"
+                model.script == ScriptOutput.TRADITIONAL -> "繁"
+                else -> "简"
+            },
+            label = NaviI18n.text("繁簡切換", model.uiScript),
+            theme = theme,
+            onClick = { model.toggleScript() }
+        )
+        ToolbarIcon(
+            icon = if (clipActive) Icons.Filled.ContentPaste else Icons.Outlined.ContentPaste,
+            iconSize = 19.dp,
+            label = NaviI18n.text("剪貼簿", model.uiScript),
+            isActive = clipActive,
+            theme = theme,
+            onClick = { model.togglePanel(ToolbarPanel.CLIPBOARD) }
+        )
+        ToolbarIcon(
+            icon = if (dictActive) Icons.AutoMirrored.Filled.LibraryBooks else Icons.AutoMirrored.Outlined.LibraryBooks,
+            iconSize = 20.dp,
+            label = NaviI18n.text("詞庫", model.uiScript),
+            isActive = dictActive,
+            theme = theme,
+            onClick = { model.togglePanel(ToolbarPanel.DICTIONARY) }
+        )
+        Spacer(modifier = Modifier.weight(1f))
+        ToolbarIcon(
+            icon = Icons.Outlined.KeyboardHide,
+            iconSize = 20.dp,
+            label = NaviI18n.text("收起鍵盤", model.uiScript),
+            theme = theme,
+            onClick = {
+                model.feedback.uiTap()
+                model.onDismissKeyboard?.invoke()
+            }
+        )
+    }
+}
+
+@Composable
+fun PreeditView(
+    selectedText: String,
+    readingText: String,
+    theme: NaviKeyboardTheme,
+    modifier: Modifier = Modifier
+) {
+    val annotated = buildAnnotatedString {
+        withStyle(SpanStyle(color = theme.primaryTextColor)) {
+            append(selectedText)
+        }
+        withStyle(SpanStyle(color = theme.secondaryTextColor)) {
+            append(readingText)
+        }
+    }
+    Text(
+        text = annotated,
+        fontSize = 13.sp,
+        fontFamily = theme.fontFamily,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier.height(16.dp)
+    )
+}
+
+private fun Modifier.reportsHold(model: KeyboardViewModel): Modifier =
+    this.pointerInput(model) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            model.setStripHeld(true)
+            waitForUpOrCancellation(pass = PointerEventPass.Initial)
+            model.setStripHeld(false)
+        }
+    }
+
+@Composable
+fun CandidateStrip(
+    model: KeyboardViewModel,
+    highlightsPrimary: Boolean = true
+) {
+    val listState = rememberLazyListState()
+    val rawCandidates = model.candidates
+    val isKaomoji = model.showsKaomoji
+    val candidates = remember(rawCandidates, isKaomoji) {
+        if (isKaomoji) rawCandidates else rawCandidates.distinctBy { it.id }
+    }
+    val primaryId = if (highlightsPrimary) candidates.firstOrNull()?.id else null
+    val isReverseLookup = model.isMandarinReverseLookup
+
+    LaunchedEffect(model.rawInput) {
+        if (candidates.isNotEmpty()) {
+            listState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(listState, candidates) {
+        snapshotFlow { listState.layoutInfo to listState.isScrollInProgress }.collect { (info, scrolling) ->
+            model.setStripScrolling(scrolling)
+            val visible = info.visibleItemsInfo
+            var count = 0
+            if (visible.isNotEmpty() && visible.first().index == 0) {
+                for (item in visible) {
+                    if (item.offset + item.size <= info.viewportEndOffset) count += 1 else break
+                }
+            }
+            model.updateStripVisibility(candidates.take(count).map { it.id })
+        }
+    }
+
+    LazyRow(
+        state = listState,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .reportsHold(model),
+        contentPadding = PaddingValues(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        itemsIndexed(
+            items = candidates,
+            key = { index, candidate -> if (isKaomoji) "kmj_${index}_${candidate.id}" else candidate.id }
+        ) { index, candidate ->
+            CandidateChip(
+                candidate = candidate,
+                isPrimary = if (isKaomoji) (highlightsPrimary && index == 0) else (candidate.id == primaryId),
+                hidesMandarinBadge = isReverseLookup,
+                onClick = { model.select(candidate) }
+            )
+        }
+    }
+}
+
+@Composable
+fun CandidateChip(
+    candidate: Candidate,
+    isPrimary: Boolean,
+    hidesMandarinBadge: Boolean = false,
+    onClick: () -> Unit
+) {
+    val theme = currentNaviKeyboardTheme()
+    val shape = CircleShape
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .let { mod ->
+                when {
+                    pressed -> mod.background(color = theme.pressedKeyFill, shape = shape)
+                    isPrimary -> mod
+                        .background(color = theme.primaryCandidateFill, shape = shape)
+                        .let { m ->
+                            if (theme.primaryCandidateBorderColor != Color.Transparent) {
+                                m.border(1.dp, theme.primaryCandidateBorderColor, shape)
+                            } else m
+                        }
+                    else -> mod
+                }
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = candidate.text,
+            fontSize = 19.5.sp,
+            fontFamily = theme.fontFamily,
+            fontWeight = if (isPrimary) FontWeight.Medium else FontWeight.Normal,
+            color = if (isPrimary) theme.primaryCandidateTextColor else theme.primaryTextColor
+        )
+        if (!hidesMandarinBadge && candidate.kind == CandidateKind.Mandarin) {
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = "普",
+                fontSize = 11.sp,
+                color = if (isPrimary) theme.primaryCandidateTextColor.copy(alpha = 0.78f) else theme.secondaryTextColor
+            )
+        }
+    }
+}
+
+/**
+ * 展開的候選面板，支援手機 5 欄、平板豎屏 8 欄、平板橫屏 10 欄，並採每頁 60 條增量載入保護字型快取記憶體。
+ */
+@Composable
+fun CandidatePanel(
+    model: KeyboardViewModel,
+    modifier: Modifier = Modifier
+) {
+    if (model.showsKaomoji) {
+        KaomojiPanel(model = model, modifier = modifier)
+        return
+    }
+    val theme = currentNaviKeyboardTheme()
+    val cols = theme.dimensions.layoutClass.candidatePanelColumns
+    val rowHeight = theme.dimensions.layoutClass.candidatePanelRowHeight.dp
+    val scrollState = rememberScrollState()
+    val allCandidates = model.panelCandidates
+    var visibleLimit by remember(model.rawInput) { mutableIntStateOf(60) }
+    val hidesMandarinBadge = model.isMandarinReverseLookup
+
+    val nearBottom by remember {
+        derivedStateOf {
+            scrollState.maxValue > 0 && scrollState.value >= scrollState.maxValue - 180
+        }
+    }
+    LaunchedEffect(nearBottom, allCandidates.size) {
+        if (nearBottom && visibleLimit < allCandidates.size) {
+            visibleLimit = min(allCandidates.size, visibleLimit + 60)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(theme.keysAreaHeight)
+            .reportsHold(model)
+            .verticalScroll(scrollState)
+            .padding(horizontal = theme.horizontalPadding)
+    ) {
+        CandidateFlowGrid(columnsCount = cols, rowHeight = rowHeight) {
+            for (candidate in allCandidates.take(visibleLimit)) {
+                Box(
+                    modifier = Modifier
+                        .height(rowHeight)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = { model.select(candidate) })
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = candidate.text,
+                            fontSize = 21.sp,
+                            fontFamily = theme.fontFamily,
+                            color = theme.primaryTextColor,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        if (!hidesMandarinBadge && candidate.kind == CandidateKind.Mandarin) {
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "普",
+                                fontSize = 11.sp,
+                                color = theme.secondaryTextColor,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KaomojiPanel(
+    model: KeyboardViewModel,
+    modifier: Modifier = Modifier
+) {
+    val theme = currentNaviKeyboardTheme()
+    val cols = theme.dimensions.layoutClass.candidatePanelColumns
+    val rowHeight = theme.dimensions.layoutClass.candidatePanelRowHeight.dp
+    val scrollState = rememberScrollState()
+    val measurer = rememberTextMeasurer()
+    val entries = model.panelCandidates
+    var visibleLimit by remember(entries.size) { mutableIntStateOf(60) }
+
+    val nearBottom by remember {
+        derivedStateOf {
+            scrollState.maxValue > 0 && scrollState.value >= scrollState.maxValue - 180
+        }
+    }
+    LaunchedEffect(nearBottom, entries.size) {
+        if (nearBottom && visibleLimit < entries.size) {
+            visibleLimit = min(entries.size, visibleLimit + 60)
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(theme.keysAreaHeight)
+            .reportsHold(model)
+            .verticalScroll(scrollState)
+            .padding(horizontal = theme.horizontalPadding)
+    ) {
+        val colWidthPx = with(LocalDensity.current) { maxWidth.toPx() } / cols.toFloat()
+        val sliced = entries.take(visibleLimit)
+        val rows = remember(sliced, colWidthPx, cols) {
+            kaomojiRows(sliced, colWidthPx, measurer, columns = cols)
+        }
+        Column {
+            for (row in rows) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    for (cell in row) {
+                        Box(
+                            modifier = Modifier
+                                .width(with(LocalDensity.current) { (colWidthPx * cell.span).toDp() })
+                                .height(rowHeight)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = { model.select(cell.candidate) }),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = cell.candidate.text,
+                                fontSize = cell.fontSizeSp.sp,
+                                color = theme.primaryTextColor,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class KaomojiCell(
+    val candidate: Candidate,
+    val span: Int,
+    val fontSizeSp: Float
+)
+
+private fun kaomojiRows(
+    candidates: List<Candidate>,
+    colWidthPx: Float,
+    measurer: TextMeasurer,
+    columns: Int = 5,
+    baseFontSp: Float = 21f,
+    minFontSp: Float = 9f
+): List<List<KaomojiCell>> {
+    if (colWidthPx <= 0f) return emptyList()
+    val rows = mutableListOf<List<KaomojiCell>>()
+    var current = mutableListOf<KaomojiCell>()
+    var used = 0
+    for (candidate in candidates) {
+        val ideal = runCatching {
+            measurer.measure(
+                text = candidate.text,
+                style = TextStyle(fontSize = baseFontSp.sp),
+                maxLines = 1,
+                softWrap = false
+            ).size.width.toFloat()
+        }.getOrDefault(0f)
+        val span = min(columns, max(1, ceil(ideal / colWidthPx).toInt()))
+        val cellWidthPx = colWidthPx * span
+        var fontSp = baseFontSp
+        if (ideal > cellWidthPx) {
+            while (fontSp > minFontSp) {
+                fontSp -= 0.5f
+                val width = runCatching {
+                    measurer.measure(
+                        text = candidate.text,
+                        style = TextStyle(fontSize = fontSp.sp),
+                        maxLines = 1,
+                        softWrap = false
+                    ).size.width.toFloat()
+                }.getOrDefault(0f)
+                if (width <= cellWidthPx) break
+            }
+        }
+        if (used + span > columns && current.isNotEmpty()) {
+            rows.add(current)
+            current = mutableListOf()
+            used = 0
+        }
+        current.add(KaomojiCell(candidate, span, fontSp))
+        used += span
+    }
+    if (current.isNotEmpty()) rows.add(current)
+    return rows
+}
+
+@Composable
+fun CandidateFlowGrid(
+    columnsCount: Int = 5,
+    rowHeight: Dp = 48.dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Layout(
+        content = content,
+        modifier = modifier
+    ) { measurables, constraints ->
+        val totalWidth = if (constraints.hasBoundedWidth) constraints.maxWidth else 1080
+        val cols = max(columnsCount, 1)
+        val colWidth = max(totalWidth / cols, 1)
+        val rowHeightPx = rowHeight.roundToPx()
+
+        val intrinsicWidths = measurables.map {
+            runCatching { it.maxIntrinsicWidth(rowHeightPx) }.getOrDefault(0)
+        }
+
+        data class PlacedItem(val index: Int, val span: Int)
+        val rows = mutableListOf<List<PlacedItem>>()
+        var currentRow = mutableListOf<PlacedItem>()
+        var usedCols = 0
+
+        for (idx in measurables.indices) {
+            val ideal = intrinsicWidths[idx]
+            val neededSpan = min(cols, max(1, ceil(ideal.toDouble() / colWidth.toDouble()).toInt()))
+            if (usedCols + neededSpan > cols && currentRow.isNotEmpty()) {
+                rows.add(currentRow)
+                currentRow = mutableListOf()
+                usedCols = 0
+            }
+            currentRow.add(PlacedItem(idx, neededSpan))
+            usedCols += neededSpan
+        }
+        if (currentRow.isNotEmpty()) {
+            rows.add(currentRow)
+        }
+
+        val placeables = arrayOfNulls<androidx.compose.ui.layout.Placeable>(measurables.size)
+        val rowWidths = arrayOfNulls<FloatArray>(rows.size)
+        for ((rowIndex, row) in rows.withIndex()) {
+            val spanTotal = row.sumOf { it.span }
+            val isLastRow = rowIndex == rows.lastIndex
+            val widths = FloatArray(row.size)
+            for ((i, item) in row.withIndex()) {
+                widths[i] = if (!isLastRow && spanTotal in 1 until cols) {
+                    (totalWidth.toFloat() * item.span) / spanTotal
+                } else {
+                    item.span * colWidth.toFloat()
+                }
+            }
+            rowWidths[rowIndex] = widths
+            for ((i, item) in row.withIndex()) {
+                placeables[item.index] = measurables[item.index].measure(
+                    Constraints.fixed(widths[i].toInt().coerceAtLeast(1), rowHeightPx)
+                )
+            }
+        }
+
+        val totalHeight = max(rows.size, 1) * rowHeightPx
+        layout(totalWidth, totalHeight) {
+            for ((rowIndex, row) in rows.withIndex()) {
+                val y = rowIndex * rowHeightPx
+                val widths = rowWidths[rowIndex] ?: continue
+                var x = 0f
+                for ((i, item) in row.withIndex()) {
+                    placeables[item.index]?.placeRelative(x = x.toInt(), y = y)
+                    x += widths[i]
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CandidateExpandButton(
+    isExpanded: Boolean,
+    script: ScriptOutput,
+    theme: NaviKeyboardTheme,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .width(46.dp)
+            .fillMaxHeight()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = ripple(bounded = false, radius = 19.dp, color = theme.primaryTextColor),
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .background(color = theme.functionKeyFill, shape = CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = NaviI18n.text(if (isExpanded) "收起候選" else "展開候選", script),
+                tint = theme.primaryTextColor,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun ToolbarIcon(
+    icon: ImageVector? = null,
+    iconSize: Dp = 20.dp,
+    iconWidth: Dp? = null,
+    iconHeight: Dp? = null,
+    text: String? = null,
+    label: String,
+    isActive: Boolean = false,
+    theme: NaviKeyboardTheme,
+    onClick: () -> Unit
+) {
+    val inactiveColor = theme.toolbarTintColor ?: theme.secondaryTextColor
+    val tint = if (isActive) theme.activeFunctionTextColor else inactiveColor
+
+    Box(
+        modifier = Modifier
+            .width(46.dp)
+            .fillMaxHeight()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = ripple(bounded = false, radius = 20.dp, color = theme.primaryTextColor),
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isActive) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .background(color = theme.activeFunctionKeyFill, shape = CircleShape)
+            )
+        }
+        if (icon != null) {
+            val sizeMod = if (iconWidth != null && iconHeight != null) {
+                Modifier.size(width = iconWidth, height = iconHeight)
+            } else {
+                Modifier.size(iconSize)
+            }
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = sizeMod
+            )
+        } else if (text != null) {
+            Text(
+                text = text,
+                fontSize = 17.5.sp,
+                fontFamily = theme.fontFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = tint,
+                style = TextStyle(
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    lineHeightStyle = LineHeightStyle(
+                        alignment = LineHeightStyle.Alignment.Center,
+                        trim = LineHeightStyle.Trim.Both
+                    )
+                )
+            )
+        }
+    }
+}
+
+private enum class ClipboardSubTab {
+    HISTORY,
+    PINNED
+}
+
+/**
+ * 剪貼簿面板：
+ * - 頂部「剪貼簿」與「鉚牢（數量）」雙膠囊切換（一般記錄為空而鉚牢非空時自動切至鉚牢）；
+ * - 一般記錄支援一鍵鉚牢／取消鉚牢與單條刪除；
+ * - 「鉚牢」欄永久保存，每列僅顯示單條刪除按鈕，「揩脫」按鈕僅於一般「剪貼簿」欄顯示。
+ */
+@Composable
+fun ClipboardPanelView(
+    model: KeyboardViewModel,
+    modifier: Modifier = Modifier
+) {
+    val theme = currentNaviKeyboardTheme()
+    fun t(key: String) = NaviI18n.text(key, model.uiScript)
+    val historyItems = model.clipboardItems
+    val pinnedItems = model.pinnedClipboardItems
+
+    var subTab by remember {
+        mutableStateOf(
+            if (historyItems.isEmpty() && pinnedItems.isNotEmpty()) ClipboardSubTab.PINNED else ClipboardSubTab.HISTORY
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(theme.keysAreaHeight),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = theme.horizontalPadding + 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ClipboardTabPill(
+                title = t("剪貼簿"),
+                selected = subTab == ClipboardSubTab.HISTORY,
+                theme = theme,
+                onClick = {
+                    model.feedback.uiTap()
+                    subTab = ClipboardSubTab.HISTORY
+                }
+            )
+            ClipboardTabPill(
+                title = "${t("鉚牢")} (${pinnedItems.size})",
+                selected = subTab == ClipboardSubTab.PINNED,
+                theme = theme,
+                onClick = {
+                    model.feedback.uiTap()
+                    subTab = ClipboardSubTab.PINNED
+                }
+            )
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            if (subTab == ClipboardSubTab.HISTORY && historyItems.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(color = theme.capsuleFill, shape = CircleShape)
+                        .clickable { model.clearClipboard() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = null,
+                        tint = theme.secondaryTextColor,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = t("揩脫"),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = theme.secondaryTextColor
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = ripple(bounded = false, radius = 15.dp, color = theme.primaryTextColor),
+                        onClick = {
+                            model.feedback.uiTap()
+                            model.activePanel = null
+                        }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = t("關閉"),
+                    tint = theme.secondaryTextColor,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        val rawActiveList = if (subTab == ClipboardSubTab.HISTORY) historyItems else pinnedItems
+        val activeList = remember(rawActiveList) { rawActiveList.distinctBy { it.id } }
+        if (activeList.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = if (subTab == ClipboardSubTab.PINNED) Icons.Outlined.PushPin else Icons.Default.ContentPaste,
+                    contentDescription = null,
+                    tint = theme.tertiaryTextColor,
+                    modifier = Modifier.size(26.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = t(if (subTab == ClipboardSubTab.PINNED) "暫時嘸沒鉚牢內容" else "暫時嘸沒複製記錄"),
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = theme.secondaryTextColor
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = t(
+                        if (subTab == ClipboardSubTab.PINNED) {
+                            "撳記錄旁邊个鉚釘，常用文字就會永遠留扗箇𡍲。"
+                        } else {
+                            "複製過个文字會自動記扗箇𡍲，撳一記就好貼進輸入框。"
+                        }
+                    ),
+                    fontSize = 12.sp,
+                    color = theme.tertiaryTextColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = theme.horizontalPadding + 4.dp,
+                    end = theme.horizontalPadding + 4.dp,
+                    bottom = 6.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(items = activeList, key = { it.id }) { item ->
+                    val isPinned = model.isClipboardItemPinned(item.text)
+                    val cardShape = RoundedCornerShape(12.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(cardShape)
+                            .background(color = theme.characterKeyFill, shape = cardShape)
+                            .border(
+                                width = 0.7.dp,
+                                color = theme.keyBorderColor,
+                                shape = cardShape
+                            )
+                            .clickable { model.insertClipboardItem(item) }
+                            .padding(start = 12.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (subTab == ClipboardSubTab.PINNED) {
+                            Icon(
+                                imageVector = Icons.Default.PushPin,
+                                contentDescription = null,
+                                tint = theme.accentTextColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        Text(
+                            text = item.text,
+                            fontSize = 15.sp,
+                            fontFamily = theme.fontFamily,
+                            color = theme.primaryTextColor,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(top = 8.dp, bottom = 8.dp, end = 4.dp)
+                        )
+                        if (subTab == ClipboardSubTab.HISTORY) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = ripple(bounded = false, radius = 16.dp, color = theme.primaryTextColor),
+                                        onClick = {
+                                            model.toggleClipboardPin(item)
+                                        }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isPinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
+                                    contentDescription = t(if (isPinned) "取消鉚牢" else "鉚牢"),
+                                    tint = if (isPinned) theme.accentTextColor else theme.secondaryTextColor,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = ripple(bounded = false, radius = 16.dp, color = theme.primaryTextColor),
+                                    onClick = {
+                                        if (subTab == ClipboardSubTab.PINNED) {
+                                            model.removePinnedClipboardItem(item.id)
+                                        } else {
+                                            model.removeClipboardItem(item.id)
+                                        }
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = t("揩脫"),
+                                tint = theme.secondaryTextColor,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClipboardTabPill(
+    title: String,
+    selected: Boolean,
+    theme: NaviKeyboardTheme,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(CircleShape)
+            .background(
+                color = if (selected) theme.activeFunctionKeyFill else theme.capsuleFill,
+                shape = CircleShape
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = title,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) theme.activeFunctionTextColor else theme.secondaryTextColor
+        )
+    }
+}
+
+/**
+ * 詞庫速查與「反查普通話」彈窗（對齊 iOS Build 24）：
+ * - 預設速查態：頂部全寬無邊框膠囊按鈕「反查普通話」，下方為搜尋欄（支援陰平聲調顯示）與結果列表；
+ * - 反查普通話態：頂部常駐「打漢語拼音...」標題，下方按用戶實際選字粒度渲染上標上海話讀音、下排漢字的注音積木塊，並自動平滑滾至最新一行。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DictionaryPopupView(
+    model: KeyboardViewModel,
+    modifier: Modifier = Modifier
+) {
+    val theme = currentNaviKeyboardTheme()
+    fun t(key: String) = NaviI18n.text(key, model.uiScript)
+    val isReverseLookup = model.isMandarinReverseLookup
+    val shape = RoundedCornerShape(14.dp)
+    val popupHeight = theme.dictionaryHeight(isReverseLookup)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = theme.horizontalPadding + 2.dp)
+            .padding(bottom = theme.dimensions.dictionaryPopupBottomPadding.dp)
+            .height(popupHeight)
+            .shadow(elevation = 4.dp, shape = shape, ambientColor = theme.keyShadowColor)
+            .background(color = theme.characterKeyFill, shape = shape)
+            .border(width = 0.8.dp, color = theme.keyBorderColor, shape = shape)
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (isReverseLookup) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(theme.dictionaryReverseButtonHeight)
+                    .background(color = theme.capsuleFill, shape = CircleShape)
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Text(
+                    text = t("打漢語拼音..."),
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = theme.secondaryTextColor
+                )
+            }
+
+            val blocks = model.committedReverseLookupBlocks
+            val blockScrollState = rememberScrollState()
+            LaunchedEffect(blocks.size, blocks.lastOrNull()?.text) {
+                if (blocks.isNotEmpty()) {
+                    blockScrollState.animateScrollTo(blockScrollState.maxValue)
+                }
+            }
+
+            if (blocks.isNotEmpty()) {
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(blockScrollState)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (block in blocks) {
+                        ReverseLookupBlockChip(block = block, theme = theme)
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.fillMaxSize())
+            }
+        } else {
+            // 頂部全寬度無邊框膠囊按鈕「反查普通話」
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(theme.dictionaryReverseButtonHeight)
+                    .clip(CircleShape)
+                    .background(color = theme.capsuleFill, shape = CircleShape)
+                    .clickable { model.activateMandarinReverseLookup() }
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
+                    contentDescription = null,
+                    tint = theme.secondaryTextColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = t("反查普通話"),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = theme.secondaryTextColor
+                )
+            }
+
+            val query = model.dictionaryQuery
+            val formattedQuery = model.formattedDictionaryQuery
+            val results = model.dictionaryResults
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(32.dp)
+                        .background(color = theme.capsuleFill, shape = CircleShape)
+                        .padding(start = 10.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = theme.secondaryTextColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    if (query.isEmpty()) {
+                        Text(
+                            text = t("打拼音或貼漢字速查…"),
+                            fontSize = 14.sp,
+                            color = theme.secondaryTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Text(
+                            text = formattedQuery,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = theme.primaryTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = ripple(bounded = false, radius = 13.dp, color = theme.primaryTextColor),
+                                    onClick = {
+                                        model.feedback.uiTap()
+                                        model.setDictionaryQueryText("")
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = t("清空"),
+                                tint = theme.secondaryTextColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                val ctx = model.contextLookupCandidate
+                if (!ctx.isNullOrEmpty() && ctx != query) {
+                    val ctxPreview = ctx.toCodePointStrings().take(3).joinToString("")
+                    Box(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(CircleShape)
+                            .background(color = theme.capsuleFill, shape = CircleShape)
+                            .clickable {
+                                model.feedback.uiTap()
+                                model.setDictionaryQueryText(ctx)
+                            }
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${t("查")}「$ctxPreview」",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = theme.primaryTextColor
+                        )
+                    }
+                }
+
+                val clip = model.latestClipboardString
+                if (!clip.isNullOrEmpty() && clip.codePointLen() <= 10 && clip != query) {
+                    Row(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(CircleShape)
+                            .background(color = theme.capsuleFill, shape = CircleShape)
+                            .clickable {
+                                model.feedback.uiTap()
+                                model.setDictionaryQueryText(clip)
+                            }
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentPaste,
+                            contentDescription = null,
+                            tint = theme.primaryTextColor,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = t("貼上"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = theme.primaryTextColor
+                        )
+                    }
+                }
+            }
+
+            if (results.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = t("嘸沒尋着搭界詞條"),
+                        fontSize = 14.sp,
+                        color = theme.secondaryTextColor
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    items(items = results) { entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { model.selectDictionaryEntry(entry) }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = entry.text,
+                                fontSize = 17.sp,
+                                fontFamily = theme.fontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                color = theme.primaryTextColor
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = entry.reading,
+                                fontSize = 13.sp,
+                                fontFamily = NaviFonts.sansSerifCondensed(LocalContext.current),
+                                color = theme.secondaryTextColor,
+                                modifier = Modifier
+                                    .background(
+                                        color = theme.capsuleFill,
+                                        shape = RoundedCornerShape(5.dp)
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                            if (!entry.comment.isNullOrEmpty()) {
+                                Text(
+                                    text = entry.comment!!,
+                                    fontSize = 13.sp,
+                                    color = theme.secondaryTextColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReverseLookupBlockChip(
+    block: ReverseLookupBlock,
+    theme: NaviKeyboardTheme
+) {
+    AnimatedVisibility(
+        visible = true,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(180))
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+            modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp)
+        ) {
+            Text(
+                text = block.reading.ifEmpty { " " },
+                fontSize = 11.5.sp,
+                fontFamily = NaviFonts.sansSerifCondensed(LocalContext.current),
+                color = theme.secondaryTextColor,
+                maxLines = 1
+            )
+            Text(
+                text = block.text,
+                fontSize = 18.sp,
+                fontFamily = theme.fontFamily,
+                fontWeight = FontWeight.Medium,
+                color = theme.primaryTextColor,
+                maxLines = 1
+            )
+        }
+    }
+}
