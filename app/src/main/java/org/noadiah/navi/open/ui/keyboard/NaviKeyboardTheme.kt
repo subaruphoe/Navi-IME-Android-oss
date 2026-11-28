@@ -45,6 +45,7 @@ data class NaviKeyboardTheme(
     val keyCornerRadius: Dp = dimensions.keyCornerRadius.dp,
     val pillCornerRadius: Dp = if (skin == KeyboardSkinID.SYSTEM) 22.dp else dimensions.keyCornerRadius.dp,
     val topBarHeight: Dp = dimensions.topBarHeight.dp,
+    val t9SyllableBarHeight: Dp = dimensions.t9SyllableBarHeight.dp,
     val dictionaryPopupHeight: Dp = dimensions.dictionaryPopupHeight.dp,
     val dictionaryReverseButtonHeight: Dp = dimensions.dictionaryReverseButtonHeight.dp,
     val fontFamily: FontFamily = FontFamily.Default,
@@ -114,8 +115,22 @@ data class NaviKeyboardTheme(
 
     fun height(
         showingDictionaryPopup: Boolean = false,
-        isReverseLookup: Boolean = false
-    ): Dp = dimensions.height(showingDictionaryPopup, isReverseLookup).dp
+        isReverseLookup: Boolean = false,
+        showingT9Syllables: Boolean = false
+    ): Dp = dimensions.height(showingDictionaryPopup, isReverseLookup, showingT9Syllables).dp
+
+    fun applyingT9CompactMetrics(): NaviKeyboardTheme {
+        if (dimensions.layoutClass != KeyboardLayoutClass.COMPACT) return this
+        val d = dimensions.applyingT9CompactMetrics()
+        return copy(
+            dimensions = d,
+            keyHeight = d.keyHeight.dp,
+            keySpacing = d.keySpacing.dp,
+            rowSpacing = d.rowSpacing.dp,
+            horizontalPadding = d.horizontalPadding.dp,
+            keyCornerRadius = d.keyCornerRadius.dp
+        )
+    }
 
     fun toMaterialColorScheme(): ColorScheme = if (isDark) {
         darkColorScheme(

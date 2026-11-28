@@ -29,14 +29,19 @@ class AndroidSQLiteDatabase(file: File) : SQLiteDatabase {
         params: List<SQLiteDatabase.Value>,
         body: (SQLiteDatabase.Row) -> Unit
     ) {
-        val selectionArgs = params.map {
-            when (it) {
-                is SQLiteDatabase.Value.Text -> it.value
-                is SQLiteDatabase.Value.IntVal -> it.value.toString()
+        val cursorFactory = PlatformSQLiteDatabase.CursorFactory { _, masterQuery, editTable, query ->
+            for ((i, p) in params.withIndex()) {
+                val idx = i + 1
+                when (p) {
+                    is SQLiteDatabase.Value.Text -> query.bindString(idx, p.value)
+                    is SQLiteDatabase.Value.IntVal -> query.bindLong(idx, p.value.toLong())
+                    is SQLiteDatabase.Value.Int64Val -> query.bindLong(idx, p.value)
+                }
             }
-        }.toTypedArray()
+            android.database.sqlite.SQLiteCursor(masterQuery, editTable, query)
+        }
 
-        db.rawQuery(sql, selectionArgs).use { cursor ->
+        db.rawQueryWithFactory(cursorFactory, sql, null, "").use { cursor ->
             val row = object : SQLiteDatabase.Row {
                 override fun string(index: Int): String =
                     if (cursor.isNull(index)) "" else (cursor.getString(index) ?: "")
@@ -46,6 +51,29 @@ class AndroidSQLiteDatabase(file: File) : SQLiteDatabase {
 
                 override fun int(index: Int): Int =
                     if (cursor.isNull(index)) 0 else cursor.getInt(index)
+
+                override fun optionalInt(index: Int): Int? =
+                    if (cursor.isNull(index)) null else cursor.getInt(index)
+
+                override fun decodeSyllables(index: Int, vocab: List<String>): Pair<String, Int> {
+                    if (cursor.isNull(index)) return "" to 0
+                    val bytes = cursor.getBlob(index) ?: return "" to 0
+                    val sylCount = bytes.size ushr 1
+                    if (sylCount <= 0) return "" to 0
+                    if (sylCount == 1) {
+                        val id = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+                        return (if (id in vocab.indices) vocab[id] else "") to 1
+                    }
+                    val sb = StringBuilder(sylCount * 4)
+                    for (idx in 0 until sylCount) {
+                        if (idx > 0) sb.append(' ')
+                        val id = ((bytes[idx * 2].toInt() and 0xFF) shl 8) or (bytes[idx * 2 + 1].toInt() and 0xFF)
+                        if (id in vocab.indices) {
+                            sb.append(vocab[id])
+                        }
+                    }
+                    return sb.toString() to sylCount
+                }
             }
             while (cursor.moveToNext()) {
                 body(row)

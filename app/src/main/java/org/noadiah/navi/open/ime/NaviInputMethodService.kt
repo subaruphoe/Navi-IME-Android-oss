@@ -158,10 +158,11 @@ class NaviInputMethodService :
             setViewTreeViewModelStoreOwner(this@NaviInputMethodService)
             setViewTreeSavedStateRegistryOwner(this@NaviInputMethodService)
             setContent {
-                val theme = resolveNaviKeyboardTheme(
+                val baseTheme = resolveNaviKeyboardTheme(
                     skin = keyboardModel.activeSkin,
                     layoutClass = keyboardModel.layoutClass
                 )
+                val theme = if (keyboardModel.usesT9Grid) baseTheme.applyingT9CompactMetrics() else baseTheme
                 CompositionLocalProvider(LocalNaviKeyboardTheme provides theme) {
                     SideEffect {
                         window?.window?.let { win ->
@@ -190,7 +191,7 @@ class NaviInputMethodService :
         syncLayoutClass(resources.configuration)
         ClipboardHistoryStore.shared.startMonitoring()
         keyboardModel.reloadFromSettings()
-        keyboardModel.showsNextKeyboardKey = keyboardModel.layoutClass.isPadFull
+        keyboardModel.showsNextKeyboardKey = false
         syncReturnKeyType(editorInfo)
         session.warmUpEngine()
     }
@@ -207,6 +208,21 @@ class NaviInputMethodService :
         if (!isBatchEditingFromIme) {
             val elapsedSinceImeEditMs = (System.nanoTime() - lastImeTextChangeNano) / 1_000_000L
             val isEchoFromRecentImeEdit = elapsedSinceImeEditMs in 0L..90L && newSelStart == newSelEnd
+            if (session.isComposing &&
+                !isEchoFromRecentImeEdit &&
+                newSelStart == 0 &&
+                newSelEnd == 0 &&
+                candidatesStart == -1 &&
+                candidatesEnd == -1
+            ) {
+                val ic = currentInputConnection
+                if (ic != null &&
+                    ic.getTextBeforeCursor(1, 0).isNullOrEmpty() &&
+                    ic.getTextAfterCursor(1, 0).isNullOrEmpty()
+                ) {
+                    session.handleExternalHostClear()
+                }
+            }
             if (session.isComposing &&
                 session.usesInlinePreedit &&
                 !isEchoFromRecentImeEdit &&

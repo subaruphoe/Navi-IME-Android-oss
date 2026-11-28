@@ -82,6 +82,10 @@ class EngineOptions(
     val usesStrictToneInput: Boolean
         get() = toneKeyEnabled && strictToneInput
 
+    /** 當前佈局下增強糾錯是否實際生效（九鍵模式固定停用，不改寫用戶為 26 鍵保存的偏好）。 */
+    val usesEnhancedTypoCorrection: Boolean
+        get() = enhancedTypoCorrection && letterLayout != LetterLayout.T9
+
     internal val effectivePreferredVariants: Map<String, String>
         get() {
             if (preferredVariants.none { (k, v) -> removedVariants[k] == v }) {
@@ -250,9 +254,11 @@ class EngineOptions(
  * - 打字記憶 v2（純實詞 `2–5` 字自組詞跨方案召回、實詞 Bigram、`selectionPrefs` 競爭衰減與單步反悔）。
  */
 class NaviLexiconEngine(
-    databaseFile: File,
+    private val databaseFile: File,
     options: EngineOptions = EngineOptions(),
-    val memory: UserMemoryStore = UserMemoryStore(null)
+    val memory: UserMemoryStore = UserMemoryStore(null),
+    private val explicitT9DatabaseFile: File? = null,
+    private val t9DatabaseFileProvider: (() -> File?)? = null
 ) : InputEngine, AutoCloseable {
 
     enum class ToneRequirement(val rawValue: Int) {
@@ -285,19 +291,19 @@ class NaviLexiconEngine(
         )
     }
 
-    private data class SentencePath(
+    internal data class SentencePath(
         val score: Int,
         val parts: List<Entry>
     )
 
-    private data class MandarinPart(
+    internal data class MandarinPart(
         val text: String,
         val simp: String,
         val pinyin: String,
         val score: Int
     )
 
-    private data class MandarinPath(
+    internal data class MandarinPath(
         val score: Int,
         val parts: List<MandarinPart>
     )
@@ -327,6 +333,7 @@ class NaviLexiconEngine(
         val letters: List<Char>
         val rawEnd: IntArray
         val apostropheEnds: Set<Int>
+        val apostropheCounts: Map<Int, Int>
         val tone1Ends: Set<Int>
         val forced: Set<Int>
 
@@ -334,6 +341,7 @@ class NaviLexiconEngine(
             val lList = ArrayList<Char>(raw.size)
             val rEnd = ArrayList<Int>(raw.size + 1).apply { add(0) }
             val apos = HashSet<Int>()
+            val aposCnt = HashMap<Int, Int>()
             val t1 = HashSet<Int>()
             val fSet = HashSet<Int>()
             for ((i, c) in raw.withIndex()) {
@@ -341,6 +349,7 @@ class NaviLexiconEngine(
                     '\'' -> {
                         if (lList.isNotEmpty()) {
                             apos.add(lList.size)
+                            aposCnt[lList.size] = (aposCnt[lList.size] ?: 0) + 1
                             fSet.add(lList.size)
                         }
                         rEnd[rEnd.lastIndex] = i + 1
@@ -361,6 +370,7 @@ class NaviLexiconEngine(
             letters = lList
             rawEnd = rEnd.toIntArray()
             apostropheEnds = apos
+            apostropheCounts = aposCnt
             tone1Ends = t1
             forced = fSet
         }
@@ -374,46 +384,73 @@ class NaviLexiconEngine(
             if (letterCount >= letters.size) String(raw) else String(raw, 0, rawEnd[letterCount])
     }
 
-    private val db: SQLiteDatabase = SQLiteDatabase.openReadOnly(databaseFile)
+    internal val db: SQLiteDatabase = SQLiteDatabase.openReadOnly(databaseFile)
+    internal var t9State: T9DatabaseState? = null
 
     /** 鎖序：`lock` → `optionsLock` → `syllabifierLock`，絕不反向持有。 */
     private val lock = ReentrantLock()
     private val optionsLock = ReentrantLock()
-    private val syllabifierLock = ReentrantLock()
+    internal val syllabifierLock = ReentrantLock()
 
-    private var activeSyllabifier: Syllabifier
-    private var isMandarinLookupActive: Boolean = false
+    internal var activeSyllabifier: Syllabifier
+    internal var activeT9Index: T9PhonologyIndex = T9PhonologyIndex.empty
+    internal var activeMandarinT9Index: T9PhonologyIndex = T9PhonologyIndex.empty
+    internal var isMandarinLookupActive: Boolean = false
+    internal var isT9LayoutActive: Boolean = false
     val syllabifier: Syllabifier
         get() = syllabifierLock.withLock { activeSyllabifier }
 
-    private val pinyinSyllabifier: Syllabifier
-    private val pinyinInputSyllabifier: Syllabifier
-    private val converter: ChineseConverter
-    private val defaultWritingByTag: Map<String, String>
-    private val functionWordClusterTexts: Set<String>
+    internal val pinyinSyllabifier: Syllabifier
+    internal val pinyinInputSyllabifier: Syllabifier
+    internal val converter: ChineseConverter
+    internal val defaultWritingByTag: Map<String, String>
+    internal val functionWordClusterTexts: Set<String>
     private val functionWordReadingsByText: Map<String, Set<String>>
     private val fwTagByTextAndReading: Map<String, String>
-    private val baseSyllables: Set<String>
+    internal val baseSyllables: Set<String>
+    internal val devoicedDbSyllables: Set<String>
+    internal val dbSyllableTopScore: Map<String, Int>
 
-    private var acceptableInputsCache: Map<String, Set<String>> = emptyMap()
-    private var acceptableInputsWithoutSuzhouOeECache: Map<String, Set<String>> = emptyMap()
-    private var inputToDbSyllables: Map<String, Set<String>> = emptyMap()
-    private var initialToDbSyllables: Map<String, Set<String>> = emptyMap()
+    internal var acceptableInputsCache: Map<String, Set<String>> = emptyMap()
+    internal var acceptableInputsWithoutSuzhouOeECache: Map<String, Set<String>> = emptyMap()
+    internal var inputToDbSyllables: Map<String, Set<String>> = emptyMap()
+    internal var initialToDbSyllables: Map<String, Set<String>> = emptyMap()
+    internal var t9PhonologyIndex: T9PhonologyIndex = T9PhonologyIndex.empty
+    internal var mandarinT9Index: T9PhonologyIndex = T9PhonologyIndex.empty
+    internal var mandarinInputToSyls: Map<String, Set<String>> = emptyMap()
+    internal var mandarinInitialToSyls: Map<String, Set<String>> = emptyMap()
 
-    private val wordCache = CostBoundedCache<List<Entry>>(budget = 15_000)
+    internal val wordCache = CostBoundedCache<List<Entry>>(budget = 15_000)
+    internal val t9WordCache = CostBoundedCache<List<Entry>>(budget = 10_000)
+    internal val t9MandarinCache = CostBoundedCache<List<MandarinPart>>(budget = 6_000)
     private val mandarinWordCache = CostBoundedCache<List<MandarinPart>>(budget = 4_000)
     private val tokenChoiceCache = HashMap<String, List<Syllabifier.Token>>()
-    private val sentencePathsCache = CostBoundedCache<List<SentencePath>>(budget = 8_000)
+    internal val sentencePathsCache = CostBoundedCache<List<SentencePath>>(budget = 8_000)
     private val knownWordCache = HashMap<String, Boolean>()
+    private val glossCache = HashMap<String, String?>()
+    private val hasGlossEntry = HashSet<String>()
     private val wuAnnotationCache = HashMap<String, String>()
 
+    internal var prefersNonBlockingVectorWarmUp: Boolean = false
     private var _stagedOptions: EngineOptions = options.copy()
-    private var _options: EngineOptions = options.copy()
+    internal var _options: EngineOptions = options.copy()
     private var lastCommittedText: String? = null
     private var previousLastCommittedText: String? = null
+    private var transientComposingContext: String? = null
+    internal val effectivePreviousContext: String?
+        get() = transientComposingContext?.takeIf { it.isNotEmpty() } ?: lastCommittedText
     private var cachedCoinedRevision: Int = -1
-    private var cachedCoinedByCount: Map<Int, List<Entry>> = emptyMap()
-    private var segmentPenalty: Int = 19_000
+    internal var cachedCoinedByCount: Map<Int, List<Entry>> = emptyMap()
+    internal var segmentPenalty: Int = 19_000
+
+    internal fun resolveT9DatabaseFile(): File? {
+        if (explicitT9DatabaseFile != null) {
+            return explicitT9DatabaseFile.takeIf { it.exists() }
+        }
+        t9DatabaseFileProvider?.invoke()?.takeIf { it.exists() }?.let { return it }
+        val sibling = File(databaseFile.parentFile, "navi_t9.sqlite")
+        return sibling.takeIf { it.exists() }
+    }
 
     var options: EngineOptions
         get() = optionsLock.withLock { _stagedOptions.copy() }
@@ -434,8 +471,10 @@ class NaviLexiconEngine(
         }
         if (changed) {
             val flag = copy.isMandarinReverseLookup
+            val t9Flag = copy.letterLayout == LetterLayout.T9
             syllabifierLock.withLock {
                 isMandarinLookupActive = flag
+                isT9LayoutActive = t9Flag
             }
         }
         return changed
@@ -469,37 +508,64 @@ class NaviLexiconEngine(
             old.nasalMedialShorthand != newValue.nasalMedialShorthand ||
             old.palatalNasalShorthand != newValue.palatalNasalShorthand ||
             old.checkedToneCoda != newValue.checkedToneCoda ||
+            old.toneKeyEnabled != newValue.toneKeyEnabled ||
             old.enabledDomains != newValue.enabledDomains ||
             old.preferredVariants != newValue.preferredVariants
         ) {
             wordCache.removeAll()
+            t9WordCache.removeAll()
+            t9MandarinCache.removeAll()
+            mandarinWordCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
             wuAnnotationCache.clear()
             knownWordCache.clear()
             cachedCoinedRevision = -1
             rebuildAcceptableInputsCache()
-        } else if (old.usesStrictToneInput != newValue.usesStrictToneInput ||
-            old.toneKeyEnabled != newValue.toneKeyEnabled
-        ) {
+        } else if (old.usesStrictToneInput != newValue.usesStrictToneInput) {
             wordCache.removeAll()
+            t9WordCache.removeAll()
+            mandarinWordCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
             wuAnnotationCache.clear()
         } else if (old.letterLayout != newValue.letterLayout ||
             old.enhancedTypoCorrection != newValue.enhancedTypoCorrection
         ) {
+            val t9Flag = newValue.letterLayout == LetterLayout.T9
+            syllabifierLock.withLock { isT9LayoutActive = t9Flag }
             tokenChoiceCache.clear()
         }
     }
 
     init {
+        isT9LayoutActive = options.letterLayout == LetterLayout.T9
         val syllables = HashSet<String>()
         db.query("SELECT text FROM syllable") { syllables.add(it.string(0)) }
         baseSyllables = syllables
+        val sylTopScores = HashMap<String, Int>(syllables.size * 2)
+        try {
+            db.query("SELECT reading, MAX(score) FROM entry WHERE syllable_count = 1 GROUP BY reading") { row ->
+                sylTopScores[row.string(0)] = row.int(1)
+            }
+        } catch (_: Throwable) {}
+        dbSyllableTopScore = sylTopScores
+        val devSyls = HashSet<String>(listOf("leq", "neq", "liq", "noq", "maq", "laq", "laeq", "gniq"))
+        try {
+            db.query("SELECT reading, yinping FROM entry WHERE (yinping & 32767) != 0") { row ->
+                val rSyls = row.string(0).split(" ").filter { it.isNotEmpty() }
+                val mask = row.int(1) and 0x7FFF
+                for ((idx, rs) in rSyls.withIndex()) {
+                    if (idx < 15 && ((mask shr idx) and 1) != 0) {
+                        devSyls.add(rs)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        devoicedDbSyllables = devSyls
         activeSyllabifier = Syllabifier(
             syllables = syllables,
-            initials = Wugniu.standaloneInitials(options.scheme).toSet()
+            initials = Wugniu.standaloneInitials(options.scheme, allowsSonorantDevoiced = !options.toneKeyEnabled).toSet()
         )
 
         val pinyin = HashSet<String>()
@@ -507,6 +573,22 @@ class NaviLexiconEngine(
         pinyinSyllabifier = Syllabifier(syllables = pinyin)
         pinyinInputSyllabifier = Syllabifier(syllables = pinyin, initials = mandarinStandaloneInitials)
         isMandarinLookupActive = options.isMandarinReverseLookup
+
+        val mdTopScores = HashMap<String, Int>(pinyin.size * 2)
+        try {
+            db.query("SELECT pinyin, MAX(score) FROM mandarin WHERE domain IS NULL AND instr(pinyin, ' ') = 0 GROUP BY pinyin") { row ->
+                mdTopScores[row.string(0)] = row.int(1)
+            }
+        } catch (_: Throwable) {}
+        val builtMdT9 = buildMandarinT9PhonologyIndex(
+            pinyinSyllables = pinyin,
+            initials = mandarinStandaloneInitials,
+            syllableTopScore = mdTopScores
+        )
+        mandarinT9Index = builtMdT9.first
+        mandarinInputToSyls = builtMdT9.second
+        mandarinInitialToSyls = builtMdT9.third
+        activeMandarinT9Index = builtMdT9.first
 
         val t2s = HashMap<String, String>()
         db.query("SELECT k, v FROM t2s") { t2s[it.string(0)] = it.string(1) }
@@ -581,6 +663,8 @@ class NaviLexiconEngine(
     }
 
     override fun close() {
+        t9State?.db?.close()
+        t9State = null
         db.close()
     }
 
@@ -595,8 +679,10 @@ class NaviLexiconEngine(
         val nasalMedial = _options.usesNasalMedialShorthand
         val palatalNasal = _options.usesPalatalNasalShorthand
         val coda = _options.checkedToneCoda
+        val allowsDevoiced = !_options.toneKeyEnabled
 
         for (s in baseSyllables) {
+            val canDevoice = devoicedDbSyllables.contains(s)
             var accepted = Wugniu.acceptableInputs(
                 entrySyllable = s,
                 distinguishesTsiedoe = _options.distinguishesTsiedoe,
@@ -604,7 +690,8 @@ class NaviLexiconEngine(
                 scheme = scheme,
                 checkedToneCoda = coda,
                 nasalMedialShorthand = nasalMedial,
-                palatalNasalShorthand = palatalNasal
+                palatalNasalShorthand = palatalNasal,
+                allowsSonorantDevoiced = allowsDevoiced && canDevoice
             )
             if (shorthand) accepted = Wugniu.applyAffricateShorthand(accepted)
             map[s] = accepted
@@ -618,13 +705,28 @@ class NaviLexiconEngine(
                     scheme = scheme,
                     checkedToneCoda = coda,
                     nasalMedialShorthand = nasalMedial,
-                    palatalNasalShorthand = palatalNasal
+                    palatalNasalShorthand = palatalNasal,
+                    allowsSonorantDevoiced = allowsDevoiced && canDevoice
                 )
                 if (shorthand) plainAccepted = Wugniu.applyAffricateShorthand(plainAccepted)
                 noSuzhouMap[s] = plainAccepted
             }
 
             syllabifierVocab.addAll(accepted)
+            if (_options.toneKeyEnabled && canDevoice && scheme != RomanizationScheme.QIAN_NAIRONG) {
+                var blockedDevoiced = Wugniu.acceptableInputs(
+                    entrySyllable = s,
+                    distinguishesTsiedoe = _options.distinguishesTsiedoe,
+                    accent = _options.accent,
+                    scheme = scheme,
+                    checkedToneCoda = coda,
+                    nasalMedialShorthand = nasalMedial,
+                    palatalNasalShorthand = palatalNasal,
+                    allowsSonorantDevoiced = true
+                )
+                if (shorthand) blockedDevoiced = Wugniu.applyAffricateShorthand(blockedDevoiced)
+                syllabifierVocab.addAll(blockedDevoiced)
+            }
             if (!_options.distinguishesTsiedoe || _options.accent.mergesIeI) {
                 val unmergedAccent = _options.accent.copy(mergesIeI = false)
                 var unmerged = Wugniu.acceptableInputs(
@@ -634,7 +736,8 @@ class NaviLexiconEngine(
                     scheme = scheme,
                     checkedToneCoda = coda,
                     nasalMedialShorthand = nasalMedial,
-                    palatalNasalShorthand = palatalNasal
+                    palatalNasalShorthand = palatalNasal,
+                    allowsSonorantDevoiced = canDevoice
                 )
                 if (shorthand) unmerged = Wugniu.applyAffricateShorthand(unmerged)
                 if (!_options.distinguishesTsiedoe) {
@@ -655,7 +758,8 @@ class NaviLexiconEngine(
                     scheme = scheme,
                     checkedToneCoda = coda,
                     nasalMedialShorthand = nasalMedial,
-                    palatalNasalShorthand = palatalNasal
+                    palatalNasalShorthand = palatalNasal,
+                    allowsSonorantDevoiced = allowsDevoiced && canDevoice
                 )
                 if (shorthand) base = Wugniu.applyAffricateShorthand(base)
                 labialAliases = accepted - base
@@ -664,6 +768,17 @@ class NaviLexiconEngine(
             for (acc in accepted) {
                 inToDb.getOrPut(acc) { HashSet() }.add(s)
                 if (labialAliases.contains(acc)) continue
+                if (Wugniu.isStandaloneSonorantYinping(acc, scheme)) continue
+                if (Wugniu.isNonStandaloneSonorantDevoiced(acc, scheme)) {
+                    if (allowsDevoiced) {
+                        if (acc.startsWith("lh")) {
+                            initMap.getOrPut("lh") { HashSet() }.add(s)
+                        } else if (scheme == RomanizationScheme.WUGNIU && acc.startsWith("kn")) {
+                            initMap.getOrPut("kn") { HashSet() }.add(s)
+                        }
+                    }
+                    continue
+                }
                 val (initStr, _) = Wugniu.splitInitialFinal(acc, scheme)
                 if (initStr.isNotEmpty()) {
                     initMap.getOrPut(initStr) { HashSet() }.add(s)
@@ -673,7 +788,7 @@ class NaviLexiconEngine(
             }
         }
 
-        val initials = Wugniu.standaloneInitials(scheme).toMutableSet()
+        val initials = Wugniu.standaloneInitials(scheme, allowsSonorantDevoiced = allowsDevoiced).toMutableSet()
         val disallowedStandalonePartials = HashSet<String>()
         if (scheme == RomanizationScheme.QIAN_NAIRONG && !_options.accent.qianVFh) {
             initials.remove("v")
@@ -699,10 +814,23 @@ class NaviLexiconEngine(
             initials = initials,
             disallowedStandalonePartials = disallowedStandalonePartials
         )
-        syllabifierLock.withLock { activeSyllabifier = updatedSyllabifier }
+        val updatedT9Index = buildT9PhonologyIndex(
+            options = _options,
+            acceptableInputsCache = map,
+            initialToDbSyllables = initMap,
+            initials = initials,
+            dbSyllableTopScore = dbSyllableTopScore
+        )
+        t9PhonologyIndex = updatedT9Index
+        val t9Flag = _options.letterLayout == LetterLayout.T9
+        syllabifierLock.withLock {
+            activeSyllabifier = updatedSyllabifier
+            activeT9Index = updatedT9Index
+            isT9LayoutActive = t9Flag
+        }
     }
 
-    private fun uncachedAcceptableInputs(entrySyl: String): Set<String> {
+    internal fun uncachedAcceptableInputs(entrySyl: String): Set<String> {
         val forms = Wugniu.acceptableInputs(
             entrySyllable = entrySyl,
             distinguishesTsiedoe = _options.distinguishesTsiedoe,
@@ -710,10 +838,21 @@ class NaviLexiconEngine(
             scheme = _options.scheme,
             checkedToneCoda = _options.checkedToneCoda,
             nasalMedialShorthand = _options.usesNasalMedialShorthand,
-            palatalNasalShorthand = _options.usesPalatalNasalShorthand
+            palatalNasalShorthand = _options.usesPalatalNasalShorthand,
+            allowsSonorantDevoiced = !_options.toneKeyEnabled && devoicedDbSyllables.contains(entrySyl)
         )
         return if (_options.usesAffricateShorthand) Wugniu.applyAffricateShorthand(forms) else forms
     }
+
+    internal fun isDisallowedInputSyllable(syllable: String): Boolean =
+        Wugniu.isDisallowedSyllable(
+            syllable = syllable,
+            distinguishesTsiedoe = _options.distinguishesTsiedoe,
+            accent = _options.accent,
+            affricateShorthand = _options.usesAffricateShorthand,
+            scheme = _options.scheme,
+            toneKeyEnabled = _options.toneKeyEnabled
+        )
 
     // MARK: - InputEngine
 
@@ -741,12 +880,22 @@ class NaviLexiconEngine(
         input: String,
         limit: Int,
         touchSamples: Map<Int, KeyTouchSample>
+    ): LookupResult = lookupCandidatesTouchSamples(input, limit, touchSamples, composingContext = null)
+
+    override fun lookupCandidatesTouchSamples(
+        input: String,
+        limit: Int,
+        touchSamples: Map<Int, KeyTouchSample>,
+        composingContext: String?
     ): LookupResult = lock.withLock {
         syncPendingStagedOptionsLocked()
+        transientComposingContext = composingContext
         try {
             compute(input, limit, touchSamples)
         } catch (_: Throwable) {
             LookupResult()
+        } finally {
+            transientComposingContext = null
         }
     }
 
@@ -773,10 +922,30 @@ class NaviLexiconEngine(
     }
 
     override fun fastPreeditDisplay(input: String): String {
+        data class FastSnap(
+            val wuSyl: Syllabifier,
+            val t9Idx: T9PhonologyIndex,
+            val mdT9Idx: T9PhonologyIndex,
+            val isMandarin: Boolean,
+            val isT9: Boolean
+        )
+        val snap = syllabifierLock.withLock {
+            FastSnap(activeSyllabifier, activeT9Index, activeMandarinT9Index, isMandarinLookupActive, isT9LayoutActive)
+        }
+        val hasDigits = input.any { it in '2'..'9' }
+        if (snap.isMandarin) {
+            if (snap.isT9 || hasDigits) {
+                return fastT9PreeditDisplay(input, pinyinInputSyllabifier, snap.mdT9Idx)
+            }
+            val parsed = ParsedInput(input)
+            val seg = pinyinInputSyllabifier.segment(parsed.letters, parsed.forced)
+            return formatPreedit(seg.tokens, parsed, seg)
+        }
+        if (snap.isT9 || hasDigits) {
+            return fastT9PreeditDisplay(input, snap.wuSyl, snap.t9Idx)
+        }
         val parsed = ParsedInput(input)
-        val (wuSyl, isMandarin) = syllabifierLock.withLock { activeSyllabifier to isMandarinLookupActive }
-        val currentSyllabifier = if (isMandarin) pinyinInputSyllabifier else wuSyl
-        val seg = currentSyllabifier.segment(parsed.letters, parsed.forced)
+        val seg = snap.wuSyl.segment(parsed.letters, parsed.forced)
         return formatPreedit(seg.tokens, parsed, seg)
     }
 
@@ -814,20 +983,29 @@ class NaviLexiconEngine(
         } catch (_: Throwable) {}
 
         if (!exists) {
+            val domainClause = mandarinDomainSQLClause()
             if (input.isNotEmpty()) {
                 try {
                     db.query(
-                        "SELECT 1 FROM mandarin WHERE replace(pinyin, ' ', '') = ? AND text = ? LIMIT 1",
+                        "SELECT domain FROM mandarin WHERE replace(pinyin, ' ', '') = ? AND text = ? $domainClause LIMIT 4",
                         listOf(SQLiteDatabase.Value.Text(input), SQLiteDatabase.Value.Text(traditionalText))
-                    ) { exists = true }
+                    ) { row ->
+                        if (filterAndScoreMandarinDomain(score = 0, domain = row.optionalString(0)) != null) {
+                            exists = true
+                        }
+                    }
                 } catch (_: Throwable) {}
             }
             if (!exists) {
                 try {
                     db.query(
-                        "SELECT 1 FROM mandarin WHERE text = ? LIMIT 1",
+                        "SELECT domain FROM mandarin WHERE text = ? $domainClause LIMIT 4",
                         listOf(SQLiteDatabase.Value.Text(traditionalText))
-                    ) { exists = true }
+                    ) { row ->
+                        if (filterAndScoreMandarinDomain(score = 0, domain = row.optionalString(0)) != null) {
+                            exists = true
+                        }
+                    }
                 } catch (_: Throwable) {}
             }
         }
@@ -945,6 +1123,7 @@ class NaviLexiconEngine(
     ): Triple<String, String, String>? {
         if (_options.isMandarinReverseLookup ||
             candidate.kind != CandidateKind.Lexicon ||
+            candidate.isEmoji ||
             candidate.containsFunctionWord ||
             input.isEmpty()
         ) {
@@ -966,10 +1145,15 @@ class NaviLexiconEngine(
         val syls = canonical.split(" ").filter { it.isNotEmpty() }
         if (syls.size != tradLen || !syls.all { baseSyllables.contains(it) }) return null
 
-        val parsed = ParsedInput(input)
-        val toks = disambiguatedTokens(parsed)
-        val isLiteralMatch = matchesTokens(toks, canonical, trad) ||
-            matchesTokens(toks, candidate.reading, trad)
+        val isLiteralMatch = if (input.any { it in '2'..'9' }) {
+            matchesT9MemoryInput(input, canonical, trad) ||
+                matchesT9MemoryInput(input, candidate.reading, trad)
+        } else {
+            val parsed = ParsedInput(input)
+            val toks = disambiguatedTokens(parsed)
+            matchesTokens(toks, canonical, trad) ||
+                matchesTokens(toks, candidate.reading, trad)
+        }
         if (!isLiteralMatch) return null
         if (containsFunctionWordMorphemeLocked(trad, canonical)) return null
 
@@ -1041,6 +1225,7 @@ class NaviLexiconEngine(
         if (outcome.changed) {
             cachedCoinedRevision = -1
             wordCache.removeAll()
+            mandarinWordCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
         }
@@ -1057,7 +1242,7 @@ class NaviLexiconEngine(
         return outcome.stats
     }
 
-    private fun refreshCoinedIndexIfNeededLocked() {
+    internal fun refreshCoinedIndexIfNeededLocked() {
         if (memory.needsLexiconMigration) {
             val outcome = migrateUpgradedMemoryLocked()
             if (outcome.changed) memory.flushAsync()
@@ -1200,18 +1385,29 @@ class NaviLexiconEngine(
     }
 
     private fun validatedSelectionPrefLocked(input: String, candidate: Candidate): Pair<String, String>? {
-        if (_options.isMandarinReverseLookup || candidate.kind != CandidateKind.Lexicon) {
+        if (_options.isMandarinReverseLookup || candidate.kind != CandidateKind.Lexicon || candidate.isEmoji) {
             return null
         }
-        val normKey = UserMemoryStore.normalizeKey(input)
+        val isT9Input = input.any { it in '2'..'9' }
+        val normKey = if (isT9Input) {
+            val cleaned = input.lowercase().filter { it in 'a'..'z' || it in '2'..'9' }
+            if (cleaned.isEmpty()) "" else "t9:$cleaned"
+        } else {
+            UserMemoryStore.normalizeKey(input)
+        }
         val trad = candidate.traditionalText
-        if (normKey.length !in 1..16 || !UserMemoryStore.isCleanTokenText(trad, 6)) return null
+        if (normKey.length !in 1..20 || !UserMemoryStore.isCleanTokenText(trad, 6)) return null
         val canonical = canonicalizeReadingLocked(candidate.reading, candidate.canonicalReading, trad)
-        val parsed = ParsedInput(input)
-        val toks = disambiguatedTokens(parsed)
-        if (toks.isEmpty()) return null
-        val isLiteralMatch = (canonical.isNotEmpty() && matchesTokens(toks, canonical, trad)) ||
-            (candidate.reading.isNotEmpty() && matchesTokens(toks, candidate.reading, trad))
+        val isLiteralMatch = if (isT9Input) {
+            (canonical.isNotEmpty() && matchesT9MemoryInput(input, canonical, trad)) ||
+                (candidate.reading.isNotEmpty() && matchesT9MemoryInput(input, candidate.reading, trad))
+        } else {
+            val parsed = ParsedInput(input)
+            val toks = disambiguatedTokens(parsed)
+            if (toks.isEmpty()) return null
+            (canonical.isNotEmpty() && matchesTokens(toks, canonical, trad)) ||
+                (candidate.reading.isNotEmpty() && matchesTokens(toks, candidate.reading, trad))
+        }
         if (!isLiteralMatch) return null
         val effectiveReading = canonical.ifEmpty { candidate.reading }
         val target = selectionPreferenceTargetLocked(trad, effectiveReading, null) ?: return null
@@ -1237,14 +1433,16 @@ class NaviLexiconEngine(
                 } else {
                     var rolling = startPrev
                     for (seg in segments) {
-                        if (rolling != null && isEligibleBigramContext(rolling) && isEligibleBigramTarget(seg.traditionalText)) {
-                            bigramsToRecord.add(rolling to seg.traditionalText)
+                        if (!seg.isEmoji) {
+                            if (rolling != null && isEligibleBigramContext(rolling) && isEligibleBigramTarget(seg.traditionalText)) {
+                                bigramsToRecord.add(rolling to seg.traditionalText)
+                            }
+                            rolling = seg.traditionalText
                         }
-                        rolling = seg.traditionalText
                     }
                 }
                 for (seg in segments) {
-                    if (seg.matchedInput.isNotEmpty()) {
+                    if (!seg.isEmoji && seg.matchedInput.isNotEmpty()) {
                         validatedSelectionPrefLocked(seg.matchedInput, seg)?.let { selectionUpdates.add(it) }
                     }
                 }
@@ -1254,12 +1452,13 @@ class NaviLexiconEngine(
             if (coinedTuple != null) {
                 lastCommittedText = coinedTuple.second
             } else {
-                val finalText = segments.joinToString("") { it.traditionalText }
+                val finalText = segments.filter { !it.isEmoji }.joinToString("") { it.traditionalText }
                 if (finalText.isNotEmpty()) lastCommittedText = finalText
             }
 
             if (memory.coinedSnapshot().revision != beforeUnigramRev) {
                 wordCache.removeAll()
+                t9WordCache.removeAll()
             }
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
@@ -1288,6 +1487,7 @@ class NaviLexiconEngine(
             previousLastCommittedText = null
             if (memory.coinedSnapshot().revision != beforeUnigramRev) {
                 wordCache.removeAll()
+                t9WordCache.removeAll()
             }
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
@@ -1306,6 +1506,8 @@ class NaviLexiconEngine(
         lock.withLock {
             cachedCoinedRevision = -1
             wordCache.removeAll()
+            t9WordCache.removeAll()
+            mandarinWordCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
         }
@@ -1324,12 +1526,16 @@ class NaviLexiconEngine(
         var didMigrate = false
         lock.withLock {
             syncPendingStagedOptionsLocked()
+            prefersNonBlockingVectorWarmUp = true
             if (memory.needsLexiconMigration) {
                 didMigrate = migrateUpgradedMemoryLocked().changed
             }
             try {
                 wordsForSyllables(listOf("non", "hau"), emptyList(), 8)
                 wordsForSyllables(listOf("zaon"), emptyList(), 8)
+                if (_options.letterLayout == LetterLayout.T9) {
+                    warmUpT9Locked()
+                }
             } catch (_: Throwable) {}
         }
         if (didMigrate) memory.flushAsync()
@@ -1338,12 +1544,17 @@ class NaviLexiconEngine(
     override fun trimMemory() {
         lock.withLock {
             wordCache.removeAll()
+            t9WordCache.removeAll()
+            t9MandarinCache.removeAll()
             mandarinWordCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
             knownWordCache.clear()
+            glossCache.clear()
+            hasGlossEntry.clear()
             wuAnnotationCache.clear()
             db.releaseMemory()
+            t9State?.db?.releaseMemory()
         }
     }
 
@@ -1359,6 +1570,8 @@ class NaviLexiconEngine(
             lastCommittedText = null
             previousLastCommittedText = null
             wordCache.removeAll()
+            t9WordCache.removeAll()
+            mandarinWordCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
         }
@@ -1488,10 +1701,15 @@ class NaviLexiconEngine(
             val p = ParsedInput(parsedRomanization.normalizedRaw)
             if (p.letters.isNotEmpty()) {
                 val tokens = disambiguatedTokens(p)
-                val queryToneReqs = if (hasExplicitToneQuery) {
+                val hasImplicitDevoicedTone = tokens.any {
+                    !isDisallowedInputSyllable(it.text) &&
+                        Wugniu.isSonorantYinpingInput(it.text, opts.scheme, opts.checkedToneCoda)
+                }
+                val queryToneReqs = if (hasExplicitToneQuery || hasImplicitDevoicedTone) {
                     tokens.map { tok ->
                         if (p.tone1Ends.contains(tok.end) ||
-                            parsedRomanization.acuteLetterIndices.any { it in tok.start until tok.end }
+                            parsedRomanization.acuteLetterIndices.any { it in tok.start until tok.end } ||
+                            (!isDisallowedInputSyllable(tok.text) && Wugniu.isSonorantYinpingInput(tok.text, opts.scheme, opts.checkedToneCoda))
                         ) {
                             ToneRequirement.REQUIRE_TONE1
                         } else {
@@ -1511,24 +1729,34 @@ class NaviLexiconEngine(
 
                 val pyKey = p.letters.joinToString("")
                 if (!hasExplicitToneQuery) {
-                    val mandarinWords = ArrayList<String>()
+                    val domainClause = mandarinDomainSQLClause()
+                    val queryLimit = if (_options.enabledDomains.isEmpty()) 12 else 24
+                    val mandarinScored = ArrayList<Pair<String, Int>>()
                     db.query(
-                        "SELECT text FROM mandarin WHERE replace(pinyin, ' ', '') = ? ORDER BY score DESC LIMIT 12",
-                        listOf(SQLiteDatabase.Value.Text(pyKey))
+                        "SELECT text, score, domain FROM mandarin WHERE replace(pinyin, ' ', '') = ? $domainClause ORDER BY score DESC LIMIT ?",
+                        listOf(SQLiteDatabase.Value.Text(pyKey), SQLiteDatabase.Value.IntVal(queryLimit))
                     ) { row ->
-                        mandarinWords.add(row.string(0))
+                        val adjScore = filterAndScoreMandarinDomain(score = row.int(1), domain = row.optionalString(2))
+                            ?: return@query
+                        mandarinScored.add(row.string(0) to adjScore)
                     }
-                    for (wuText in mandarinWords) {
+                    if (_options.enabledDomains.isNotEmpty()) {
+                        mandarinScored.sortByDescending { it.second }
+                    }
+                    val targetTexts = mandarinScored.take(12).map { it.first to (null as String?) }
+                    for ((wuText, note) in targetTexts) {
                         db.query(
                             "SELECT text, COALESCE(simp, text), reading, score, gloss, source, domain, yinping, fw_tag FROM entry WHERE text = ? ORDER BY reading_weight DESC, score DESC LIMIT 4",
                             listOf(SQLiteDatabase.Value.Text(wuText))
                         ) { row ->
+                            val existingGloss = row.optionalString(4)
+                            val mergedGloss = if (!existingGloss.isNullOrEmpty()) existingGloss else note
                             appendEntry(
                                 text = row.string(0),
                                 simp = row.string(1),
                                 reading = row.string(2),
                                 score = row.int(3),
-                                gloss = row.optionalString(4),
+                                gloss = mergedGloss,
                                 source = row.string(5),
                                 domain = row.optionalString(6),
                                 yinping = row.int(7),
@@ -1540,12 +1768,15 @@ class NaviLexiconEngine(
 
                 if (out.size < limit && pyKey.length >= 2 &&
                     tokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE } &&
-                    tokens.none { Wugniu.isDisallowedSyllable(it.text, opts.distinguishesTsiedoe, opts.accent, opts.usesAffricateShorthand, opts.scheme) }
+                    tokens.none { isDisallowedInputSyllable(it.text) }
                 ) {
                     val minSylCount = max(2, tokens.size + 1)
                     var fuzzyPrefixes: List<String>
                     var canBuildPrefix = true
-                    if (opts.scheme == RomanizationScheme.WUGNIU && opts.checkedToneCoda.effective(RomanizationScheme.WUGNIU) == CheckedToneCoda.Q) {
+                    if (opts.scheme == RomanizationScheme.WUGNIU &&
+                        opts.checkedToneCoda.effective(RomanizationScheme.WUGNIU) == CheckedToneCoda.Q &&
+                        !hasImplicitDevoicedTone
+                    ) {
                         fuzzyPrefixes = listOf(tokens.joinToString("") { Wugniu.fuzzySyllable(Wugniu.indexSyllable(it.text)) })
                     } else {
                         fuzzyPrefixes = listOf("")
@@ -1577,8 +1808,14 @@ class NaviLexiconEngine(
                                 val reading = row.string(2)
                                 val yinping = row.int(7)
                                 if (!matchesToneRequirements(queryToneReqs, yinping)) return@query
-                                val disp = Wugniu.displayReading(reading, opts.distinguishesTsiedoe, opts.accent, opts.scheme, opts.checkedToneCoda, text)
-                                if (!disp.replace(" ", "").startsWith(pyKey)) return@query
+                                if (hasImplicitDevoicedTone) {
+                                    val rdgSyls = reading.split(" ").filter { it.isNotEmpty() }.take(tokens.size).joinToString(" ")
+                                    val pfxText = text.toCodePointStrings().take(tokens.size).joinToString("")
+                                    if (!matchesTokens(tokens, rdgSyls, pfxText)) return@query
+                                } else {
+                                    val disp = Wugniu.displayReading(reading, opts.distinguishesTsiedoe, opts.accent, opts.scheme, opts.checkedToneCoda, text)
+                                    if (!disp.replace(" ", "").startsWith(pyKey)) return@query
+                                }
                                 appendEntry(
                                     text = text,
                                     simp = row.string(1),
@@ -1651,6 +1888,9 @@ class NaviLexiconEngine(
         if (_options.isMandarinReverseLookup) {
             return computeMandarinReverseLookup(input, limit, touchSamples)
         }
+        if (_options.letterLayout == LetterLayout.T9 || input.any { it in '2'..'9' }) {
+            return computeT9(input, limit)
+        }
         val p = ParsedInput(input)
         val n = p.letters.size
         if (n <= 0) return LookupResult()
@@ -1665,19 +1905,20 @@ class NaviLexiconEngine(
             tokens.last().end == n &&
             (tokens.size >= 2 || tokens[0].kind == Syllabifier.Token.Kind.SYLLABLE)
         var hasDisallowedSharp = tokens.any {
-            Wugniu.isDisallowedSyllable(it.text, opts.distinguishesTsiedoe, opts.accent, opts.usesAffricateShorthand, opts.scheme)
+            isDisallowedInputSyllable(it.text)
         }
         val pinyinSeg = pinyinSyllabifier.segment(p.letters, p.forced)
         val fullPinyin = opts.allowsMandarinPinyin && p.tone1Ends.isEmpty() && pinyinSeg.trailingPartial.isEmpty()
 
         var out = ArrayList<Candidate>()
         val seen = HashSet<String>()
+        val triggers = ArrayList<String>()
         var primaryLongSentence: List<String>? = null
         var longSentenceVariants = 0
         var pinnedHeadCount = 1
 
-        fun add(c: Candidate) {
-            if (c.kind == CandidateKind.Lexicon && c.matchedInput == fullRaw && c.text.codePointLen() >= 5) {
+        fun add(c: Candidate, trigger: Boolean = false) {
+            if (c.kind == CandidateKind.Lexicon && !c.isEmoji && c.matchedInput == fullRaw && c.text.codePointLen() >= 5) {
                 val chars = c.text.toCodePointStrings()
                 val primary = primaryLongSentence
                 if (primary != null) {
@@ -1689,6 +1930,7 @@ class NaviLexiconEngine(
             }
             if (seen.add(c.text)) {
                 out.add(c)
+                if (trigger) triggers.add(c.traditionalText)
             }
         }
 
@@ -1772,6 +2014,7 @@ class NaviLexiconEngine(
         } else {
             wordsForTokens(tokens, activeToneReqs, exactLimit, whole, allowSelectionBoost = true)
         }
+        var hasExactWuWord = exactTokens.isNotEmpty()
         val literalExactTopScore = exactTokens.firstOrNull()?.score ?: 0
 
         val literalPaths = if (!hasDisallowedSharp && tokens.size >= 2) {
@@ -1802,23 +2045,35 @@ class NaviLexiconEngine(
         }
 
         val mandarinCandidates = ArrayList<Candidate>()
+        val mandarinTriggers = ArrayList<String>()
         var exactMandarinCount = 0
         var topMandarinPathScore = Int.MIN_VALUE / 4
         if (fullPinyin) {
+            val domainClause = mandarinDomainSQLClause()
+            val queryLimit = if (_options.enabledDomains.isEmpty()) 6 else 16
+            val exactRows = ArrayList<MandarinPart>()
             db.query(
-                "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE replace(pinyin, ' ', '') = ? ORDER BY score DESC LIMIT 6",
-                listOf(SQLiteDatabase.Value.Text(whole))
+                "SELECT text, COALESCE(simp, text), pinyin, score, domain FROM mandarin WHERE replace(pinyin, ' ', '') = ? $domainClause ORDER BY score DESC LIMIT ?",
+                listOf(SQLiteDatabase.Value.Text(whole), SQLiteDatabase.Value.IntVal(queryLimit))
             ) { row ->
+                val sc = filterAndScoreMandarinDomain(score = row.int(3), domain = row.optionalString(4))
+                    ?: return@query
+                exactRows.add(MandarinPart(row.string(0), row.string(1), row.string(2), sc))
+            }
+            if (_options.enabledDomains.isNotEmpty()) {
+                exactRows.sortByDescending { it.score }
+            }
+            for (item in exactRows.take(6)) {
                 exactMandarinCount += 1
-                val sc = row.int(3)
                 if (exactMandarinCount == 1) {
                     val sylCount = max(1, pinyinSeg.syllables.size)
-                    topMandarinPathScore = sc - segmentPenalty + 5_500 * max(0, sylCount - 1)
+                    topMandarinPathScore = item.score - segmentPenalty + 5_500 * max(0, sylCount - 1)
                 }
-                val text = if (opts.script == ScriptOutput.SIMPLIFIED) row.string(1) else row.string(0)
+                val text = if (opts.script == ScriptOutput.SIMPLIFIED) item.simp else item.text
                 mandarinCandidates.add(
-                    Candidate(text = text, traditionalText = row.string(0), reading = row.string(2), matchedInput = fullRaw, kind = CandidateKind.Mandarin)
+                    Candidate(text = text, traditionalText = item.text, reading = item.pinyin, matchedInput = fullRaw, kind = CandidateKind.Mandarin)
                 )
+                if (mandarinTriggers.size < 3) mandarinTriggers.add(item.text)
             }
             if (exactMandarinCount == 0 && pinyinSeg.syllables.size in 2..8) {
                 for (ms in bestMandarinSentences(pinyinSeg.syllables)) {
@@ -1826,6 +2081,7 @@ class NaviLexiconEngine(
                     mandarinCandidates.add(
                         Candidate(text = ms.text, traditionalText = ms.traditional, reading = ms.pinyin, matchedInput = fullRaw, kind = CandidateKind.Mandarin)
                     )
+                    if (mandarinTriggers.size < 3) mandarinTriggers.add(ms.traditional)
                 }
             }
         }
@@ -1881,6 +2137,7 @@ class NaviLexiconEngine(
             activeTokens = latticeOutcome.primaryTokens
             hasFullMatch = true
             hasDisallowedSharp = false
+            if (latticeOutcome.hasExactWord) hasExactWuWord = true
 
             val literalFirstWu = exactTokens.firstOrNull()?.let { makeCandidate(it, fullRaw) }
                 ?: sentenceCandidates.firstOrNull()
@@ -1894,6 +2151,8 @@ class NaviLexiconEngine(
             }
             pinnedHeadCount = if (activeTokens.size >= 3) 1 else min(3, out.size)
             for (extra in latticeOutcome.additionalCandidates) add(extra)
+            triggers.clear()
+            triggers.add(latticeOutcome.primaryCandidate.traditionalText)
         }
 
         if (shouldPromoteMandarin) {
@@ -1905,23 +2164,28 @@ class NaviLexiconEngine(
         }
 
         if (!hasDisallowedSharp) {
+            val latticePromoted = latticeOutcome?.promotesToPrimary == true
             for (coinedEntry in coinedEntries) {
-                add(makeCandidate(coinedEntry, fullRaw))
+                add(makeCandidate(coinedEntry, fullRaw), trigger = hasFullMatch && !latticePromoted)
             }
 
             if (exactTokens.isEmpty()) {
                 for ((i, sc) in sentenceCandidates.withIndex()) {
-                    add(sc)
+                    add(
+                        sc,
+                        trigger = hasFullMatch && !shouldPromoteMandarin && !latticePromoted &&
+                            (i == 0 || (i < 3 && sc.traditionalText.contains("不")))
+                    )
                     if (i == 0) addPrefixWords(tokens, sc.traditionalText)
                 }
             } else {
                 val exactCap = if (tokens.size == 1) exactTokens.size else 12
                 for ((i, e) in exactTokens.take(exactCap).withIndex()) {
-                    add(makeCandidate(e, fullRaw))
+                    add(makeCandidate(e, fullRaw), trigger = hasFullMatch && !latticePromoted && i < 3)
                     if (i == 0) addPrefixWords(tokens, e.text)
                 }
-                for (sc in sentenceCandidates) {
-                    add(sc)
+                for ((i, sc) in sentenceCandidates.withIndex()) {
+                    add(sc, trigger = hasFullMatch && !latticePromoted && i < 2 && sc.traditionalText.startsWith("不"))
                 }
             }
 
@@ -1937,8 +2201,8 @@ class NaviLexiconEngine(
                         !(zMeansZh && e.reading.split(" ").any { it.startsWith("zi") }) &&
                         matchesToneRequirements(acronymToneReqs, e.yinping)
                 }
-                for (e in acronymHits) {
-                    add(makeCandidate(e, fullRaw))
+                for ((i, e) in acronymHits.withIndex()) {
+                    add(makeCandidate(e, fullRaw), trigger = i == 0 && !shouldPromoteMandarin && !latticePromoted)
                 }
             }
         }
@@ -1956,7 +2220,7 @@ class NaviLexiconEngine(
                         this.addAll(tail)
                     }
                 }
-                val fullMatchCount = out.takeWhile { it.matchedInput == fullRaw }.size
+                val fullMatchCount = out.takeWhile { it.matchedInput == fullRaw && !it.isEmoji }.size
                 val insertAt = if (literalExactTopScore >= 1600 && !latticeOutcome.usedTouchSample) {
                     min(max(1, min(fullMatchCount, 2)), out.size)
                 } else {
@@ -1979,16 +2243,14 @@ class NaviLexiconEngine(
                 val prefixTokens = tokenSeq.subList(0, len)
                 val endLetterIdx = prefixTokens.last().end
                 if (endLetterIdx >= n) continue
-                if (prefixTokens.any {
-                        Wugniu.isDisallowedSyllable(it.text, opts.distinguishesTsiedoe, opts.accent, opts.usesAffricateShorthand, opts.scheme)
-                    }
-                ) {
+                if (prefixTokens.any { isDisallowedInputSyllable(it.text) }) {
                     continue
                 }
                 val matched = p.rawPrefix(endLetterIdx)
                 val prefixKey = prefixTokens.joinToString("") { it.text }
                 val prefixLimit = if (len == 1) 256 else 16
-                for (e in wordsForTokens(prefixTokens, emptyList(), prefixLimit, prefixKey)) {
+                val prefixToneReqs = if (activeToneReqs.size >= len) activeToneReqs.subList(0, len) else emptyList()
+                for (e in wordsForTokens(prefixTokens, prefixToneReqs, prefixLimit, prefixKey)) {
                     add(makeCandidate(e, matched))
                 }
             }
@@ -2169,12 +2431,20 @@ class NaviLexiconEngine(
             if (states.isEmpty()) continue
             val targets = HashSet<Int>()
             for (edge in edgeGraph[i]) {
-                if (Wugniu.isDisallowedSyllable(edge.text, opts.distinguishesTsiedoe, opts.accent, opts.usesAffricateShorthand, opts.scheme)) {
+                if (isDisallowedInputSyllable(edge.text)) {
+                    continue
+                }
+                if (edge.editCount > 0 &&
+                    (Wugniu.isStandaloneSonorantYinping(edge.text, opts.scheme) ||
+                        Wugniu.isNonStandaloneSonorantDevoiced(edge.text, opts.scheme))
+                ) {
                     continue
                 }
                 val stepStructCost = when {
                     edge.kind == Syllabifier.Token.Kind.INITIAL -> 7_500
+                    Wugniu.isStandaloneSonorantYinping(edge.text, opts.scheme) -> 7_800
                     n > 1 && bareSplitSyllables.contains(edge.text) -> 3_900
+                    Wugniu.isNonStandaloneSonorantDevoiced(edge.text, opts.scheme) -> 3_400
                     else -> 3_000
                 }
                 val tok = Syllabifier.Token(edge.text, edge.start, edge.end, edge.kind)
@@ -2294,9 +2564,11 @@ class NaviLexiconEngine(
                         if (touchesEdit) {
                             val prevPart = if (partIdx > 0) bestPath.parts[partIdx - 1] else null
                             val nextPart = if (partIdx + 1 < bestPath.parts.size) bestPath.parts[partIdx + 1] else null
+                            val isCurrEnd = partIdx + 1 == bestPath.parts.size
+                            val isNextEnd = partIdx + 2 == bestPath.parts.size
                             val hasStrongPair = (len >= 2 && part.score >= 2000) ||
-                                (prevPart != null && contextBonus(prevPart, part, len, false) >= 3400) ||
-                                (nextPart != null && contextBonus(part, nextPart, 1, false) >= 3400)
+                                (prevPart != null && contextBonus(prevPart, part, len, false, isCurrEnd) >= 3400) ||
+                                (nextPart != null && contextBonus(part, nextPart, 1, false, isNextEnd) >= 3400)
                             if (!hasStrongPair) {
                                 allEditedSupported = false
                                 break
@@ -2323,7 +2595,8 @@ class NaviLexiconEngine(
                             !parsed.apostropheEnds.contains(st.tokens[tokCursor].start)
                         ) {
                             val prevPart = if (partIdx > 0) bestPath.parts[partIdx - 1] else null
-                            val strongPrev = prevPart != null && contextBonus(prevPart, part, 1, false) >= 3400
+                            val isCurrEnd = partIdx + 1 == bestPath.parts.size
+                            val strongPrev = prevPart != null && contextBonus(prevPart, part, 1, false, isCurrEnd) >= 3400
                             if (!strongPrev) {
                                 leavesDanglingSplitVowel = true
                                 break
@@ -2372,7 +2645,7 @@ class NaviLexiconEngine(
             else -> false
         }
 
-        if (opts.enhancedTypoCorrection && wouldPromote) {
+        if (opts.usesEnhancedTypoCorrection && wouldPromote) {
             val secondDistinct = evaluated.drop(1).firstOrNull {
                 it.primaryCandidate.reading != best.primaryCandidate.reading &&
                     it.primaryCandidate.text != best.primaryCandidate.text &&
@@ -2433,6 +2706,27 @@ class NaviLexiconEngine(
             hasExactWord = best.hasExactWord,
             usedTouchSample = best.state.usedTouch
         )
+    }
+
+    internal fun lookupGloss(traditionalText: String): String? {
+        if (traditionalText.isEmpty()) return null
+        if (hasGlossEntry.contains(traditionalText)) {
+            return glossCache[traditionalText]
+        }
+        var found: String? = null
+        try {
+            db.query(
+                "SELECT gloss FROM entry WHERE text = ? AND gloss IS NOT NULL AND gloss != '' ORDER BY score DESC LIMIT 1",
+                listOf(SQLiteDatabase.Value.Text(traditionalText))
+            ) { row -> found = row.optionalString(0) }
+        } catch (_: Throwable) {}
+        if (glossCache.size > 4096) {
+            glossCache.clear()
+            hasGlossEntry.clear()
+        }
+        glossCache[traditionalText] = found
+        hasGlossEntry.add(traditionalText)
+        return found
     }
 
     private fun computePredictions(context: String, limit: Int): List<Candidate> {
@@ -2512,7 +2806,7 @@ class NaviLexiconEngine(
 
     // MARK: - Words & Token Matching
 
-    private fun filterAndScoreDomain(e: Entry): Entry? {
+    internal fun filterAndScoreDomain(e: Entry): Entry? {
         val domStr = e.domain
         if (domStr.isNullOrEmpty()) {
             return if (e.source == "domain") null else e
@@ -2526,7 +2820,32 @@ class NaviLexiconEngine(
         return if (matched) e.copy(score = e.score + 1200) else e
     }
 
-    private fun applyMemoryAndContext(
+    /**
+     * 過濾並為 `mandarin` 表中的專業領域詞條（`domain != null`）計分：
+     * 基礎普通話詞庫（`domain == null`）始終保留；領域詞條僅於對應領域已開啟時保留並加 `+1200` 提權。
+     */
+    internal fun filterAndScoreMandarinDomain(score: Int, domain: String?): Int? {
+        if (domain.isNullOrEmpty()) return score
+        val enabled = _options.enabledDomains
+        if (enabled.isEmpty()) return null
+        val matched = domain.split(",").any {
+            val d = LexiconDomain.fromRawValue(it)
+            d != null && enabled.contains(d)
+        }
+        return if (matched) score + 1200 else null
+    }
+
+    /**
+     * 為 `mandarin` SQL 查詢附加領域過濾條件，避免停用領域的高分詞在 SQL `LIMIT` 階段擠掉基礎詞條或已開啟領域詞條。
+     */
+    internal fun mandarinDomainSQLClause(): String {
+        val enabled = _options.enabledDomains
+        if (enabled.isEmpty()) return "AND domain IS NULL"
+        val clauses = enabled.map { it.rawValue }.sorted().joinToString(" OR ") { "domain LIKE '%$it%'" }
+        return "AND (domain IS NULL OR $clauses)"
+    }
+
+    internal fun applyMemoryAndContext(
         entries: List<Entry>,
         inputKey: String?,
         allowSelectionBoost: Boolean = false
@@ -2540,8 +2859,11 @@ class NaviLexiconEngine(
         if (selectionBoosts.isEmpty()) return entries
         var anyBoosted = false
         val adjusted = entries.map { orig ->
+            var delta = 0
             val target = selectionPreferenceTargetLocked(orig.text, orig.reading, orig.fwTag)
-            val delta = if (target != null) (selectionBoosts[target] ?: 0) else 0
+            if (target != null) {
+                delta += selectionBoosts[target] ?: 0
+            }
             if (delta != 0) {
                 anyBoosted = true
                 orig.copy(score = orig.score + delta)
@@ -2553,7 +2875,7 @@ class NaviLexiconEngine(
     }
 
     private fun matchingDbSyllables(token: Syllabifier.Token, allowBareNasalAsInitial: Boolean = false): Set<String> {
-        if (Wugniu.isDisallowedSyllable(token.text, _options.distinguishesTsiedoe, _options.accent, _options.usesAffricateShorthand, _options.scheme)) {
+        if (isDisallowedInputSyllable(token.text)) {
             return emptySet()
         }
         return when (token.kind) {
@@ -2578,23 +2900,27 @@ class NaviLexiconEngine(
 
     private fun toneRequirements(tokens: List<Syllabifier.Token>, tone1Ends: Set<Int>): List<ToneRequirement> {
         val strict = _options.usesStrictToneInput
-        if (tone1Ends.isEmpty() && !strict) return emptyList()
+        val scheme = _options.scheme
+        val coda = _options.checkedToneCoda
+        val hasImplicitDevoiced = tokens.any { tok ->
+            Wugniu.isSonorantYinpingInput(tok.text, scheme, coda) ||
+                (tok.kind == Syllabifier.Token.Kind.INITIAL && scheme == RomanizationScheme.WUGNIU && tok.text == "kn")
+        }
+        if (tone1Ends.isEmpty() && !strict && !hasImplicitDevoiced) return emptyList()
         return tokens.map { tok ->
             when {
                 tone1Ends.contains(tok.end) -> ToneRequirement.REQUIRE_TONE1
-                strict && (tok.kind == Syllabifier.Token.Kind.SYLLABLE || tok.kind == Syllabifier.Token.Kind.INITIAL) -> {
-                    if (_options.scheme != RomanizationScheme.QIAN_NAIRONG && (tok.text == "mh" || tok.text == "nh")) {
-                        ToneRequirement.REQUIRE_TONE1
-                    } else {
-                        ToneRequirement.REQUIRE_NON_TONE1
-                    }
-                }
+                Wugniu.isSonorantYinpingInput(tok.text, scheme, coda) ||
+                    (tok.kind == Syllabifier.Token.Kind.INITIAL && scheme == RomanizationScheme.WUGNIU && tok.text == "kn") ->
+                    ToneRequirement.REQUIRE_TONE1
+                strict && (tok.kind == Syllabifier.Token.Kind.SYLLABLE || tok.kind == Syllabifier.Token.Kind.INITIAL) ->
+                    ToneRequirement.REQUIRE_NON_TONE1
                 else -> ToneRequirement.ANY
             }
         }
     }
 
-    private fun matchesToneRequirements(reqs: List<ToneRequirement>, yinpingMask: Int): Boolean {
+    internal fun matchesToneRequirements(reqs: List<ToneRequirement>, yinpingMask: Int): Boolean {
         if (reqs.isEmpty()) return true
         for ((idx, req) in reqs.withIndex()) {
             if (idx >= 15) break
@@ -2613,7 +2939,7 @@ class NaviLexiconEngine(
         return true
     }
 
-    private fun passesSuzhouOeEGate(inputSyl: String, entrySyl: String, entryChar: String?): Boolean {
+    internal fun passesSuzhouOeEGate(inputSyl: String, entrySyl: String, entryChar: String?): Boolean {
         if (!_options.accent.suzhouOeE) return true
         val plainSet = acceptableInputsWithoutSuzhouOeECache[entrySyl]
         if (plainSet != null && !plainSet.contains(inputSyl)) {
@@ -2622,6 +2948,13 @@ class NaviLexiconEngine(
             }
         }
         return true
+    }
+
+    internal fun passesDevoicedCheckedGate(inputSyl: String, entryChar: String?): Boolean {
+        if (!Wugniu.isCheckedSonorantDevoicedInput(inputSyl, _options.scheme, _options.checkedToneCoda)) {
+            return true
+        }
+        return entryChar != null && Wugniu.devoicedCheckedCharacters.contains(entryChar)
     }
 
     private fun matchesTokens(tokens: List<Syllabifier.Token>, entryReading: String, entryText: String = ""): Boolean {
@@ -2637,11 +2970,12 @@ class NaviLexiconEngine(
             val ch = if (hasAlignedChars) entryChars[idx] else null
             when (tok.kind) {
                 Syllabifier.Token.Kind.SYLLABLE -> {
-                    if (Wugniu.isDisallowedSyllable(tok.text, _options.distinguishesTsiedoe, _options.accent, _options.usesAffricateShorthand, _options.scheme)) {
+                    if (isDisallowedInputSyllable(tok.text)) {
                         return false
                     }
                     if (allowed.contains(tok.text)) {
                         if (!passesSuzhouOeEGate(tok.text, entrySyl, ch)) return false
+                        if (!passesDevoicedCheckedGate(tok.text, ch)) return false
                         continue
                     }
                     if (hasInitialToken && (tok.text == "n" || tok.text == "m") &&
@@ -2653,13 +2987,21 @@ class NaviLexiconEngine(
                 }
                 Syllabifier.Token.Kind.INITIAL -> {
                     if (initialToDbSyllables[tok.text]?.contains(entrySyl) != true) return false
+                    if (tok.text == "lh") {
+                        val isCheckedDevoiced = ch != null && Wugniu.devoicedCheckedCharacters.contains(ch)
+                        if (!isCheckedDevoiced && !devoicedDbSyllables.contains(entrySyl)) {
+                            return false
+                        }
+                    }
                 }
                 Syllabifier.Token.Kind.PARTIAL -> {
-                    if (Wugniu.isDisallowedSyllable(tok.text, _options.distinguishesTsiedoe, _options.accent, _options.usesAffricateShorthand, _options.scheme)) {
+                    if (isDisallowedInputSyllable(tok.text)) {
                         return false
                     }
                     val ok = allowed.any { cand ->
-                        cand.startsWith(tok.text) && passesSuzhouOeEGate(cand, entrySyl, ch)
+                        cand.startsWith(tok.text) &&
+                            passesSuzhouOeEGate(cand, entrySyl, ch) &&
+                            passesDevoicedCheckedGate(cand, ch)
                     }
                     if (!ok) return false
                 }
@@ -2676,10 +3018,7 @@ class NaviLexiconEngine(
         allowSelectionBoost: Boolean = false
     ): List<Entry> {
         if (tokens.isEmpty()) return emptyList()
-        if (tokens.any {
-                Wugniu.isDisallowedSyllable(it.text, _options.distinguishesTsiedoe, _options.accent, _options.usesAffricateShorthand, _options.scheme)
-            }
-        ) {
+        if (tokens.any { isDisallowedInputSyllable(it.text) }) {
             return emptyList()
         }
         val allCompleteSyllables = tokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
@@ -2829,6 +3168,12 @@ class NaviLexiconEngine(
                 if (!matchingSyls.contains(rawReading)) return@query
                 val e = filterAndScoreDomain(Entry(row)) ?: return@query
                 if (!matchesToneRequirements(singleReqs, e.yinping)) return@query
+                if (token.kind == Syllabifier.Token.Kind.INITIAL && token.text == "lh") {
+                    val isTone1 = (e.yinping and 1) != 0
+                    val firstCp = e.text.toCodePointStrings().firstOrNull()
+                    val isCheckedDevoiced = firstCp != null && Wugniu.devoicedCheckedCharacters.contains(firstCp)
+                    if (!isTone1 && !isCheckedDevoiced) return@query
+                }
                 if (token.kind == Syllabifier.Token.Kind.PARTIAL && !matchesTokens(listOf(token), e.reading, e.text)) {
                     return@query
                 }
@@ -2866,10 +3211,7 @@ class NaviLexiconEngine(
     ): List<Entry> {
         if (inputSyllables.isEmpty()) return emptyList()
         val scheme = _options.scheme
-        if (inputSyllables.any {
-                Wugniu.isDisallowedSyllable(it, _options.distinguishesTsiedoe, _options.accent, _options.usesAffricateShorthand, scheme)
-            }
-        ) {
+        if (inputSyllables.any { isDisallowedInputSyllable(it) }) {
             return emptyList()
         }
 
@@ -2920,6 +3262,16 @@ class NaviLexiconEngine(
                             ((dispSyl.startsWith("gni") || dispSyl.startsWith("nyi")) && inSyl == "ni" + dispSyl.substring(3)) ||
                                 (scheme == RomanizationScheme.YAHWE && dispSyl.startsWith("ny") && !dispSyl.startsWith("nyi") && inSyl == "ni" + dispSyl.substring(2))
                             ) -> true
+                        scheme != RomanizationScheme.QIAN_NAIRONG -> {
+                            val canonDisp = Wugniu.fromYahwe(Wugniu.indexSyllable(dispSyl))
+                            val devForms = Wugniu.sonorantDevoicedForms(
+                                schemeForms = setOf(dispSyl),
+                                canonicalDbSyl = canonDisp,
+                                scheme = scheme,
+                                includeNonStandalone = !_options.toneKeyEnabled
+                            )
+                            devForms.contains(inSyl)
+                        }
                         else -> false
                     }
                 }
@@ -2989,13 +3341,14 @@ class NaviLexiconEngine(
         for (idx in inputSyllables.indices) {
             val inputSyl = inputSyllables[idx]
             val entrySyl = entrySyllables[idx]
-            if (Wugniu.isDisallowedSyllable(inputSyl, _options.distinguishesTsiedoe, _options.accent, _options.usesAffricateShorthand, _options.scheme)) {
+            if (isDisallowedInputSyllable(inputSyl)) {
                 return false
             }
             val allowed = acceptableInputsCache[entrySyl] ?: uncachedAcceptableInputs(entrySyl)
             if (!allowed.contains(inputSyl)) return false
             val ch = if (hasAlignedChars) entryChars[idx] else null
             if (!passesSuzhouOeEGate(inputSyl, entrySyl, ch)) return false
+            if (!passesDevoicedCheckedGate(inputSyl, ch)) return false
         }
         return true
     }
@@ -3129,7 +3482,7 @@ class NaviLexiconEngine(
         return if (changed) out.toString() else text
     }
 
-    private fun applyFunctionWordPreference(entries: List<Entry>): List<Entry> {
+    internal fun applyFunctionWordPreference(entries: List<Entry>): List<Entry> {
         if (entries.none { it.fwTag != null }) return entries
         val prefs = _options.effectivePreferredVariants
         val prefGeq = prefs["{geq}"] ?: defaultWritingByTag["{geq}"] ?: "箇"
@@ -3263,18 +3616,30 @@ class NaviLexiconEngine(
 
     // MARK: - Contextual Sentence Composition (Viterbi + Collocation LM)
 
-    private fun contextBonus(
+    internal fun contextBonus(
         prev: Entry?,
         curr: Entry,
         spanLength: Int,
-        isStart: Boolean
+        isStart: Boolean,
+        isEnd: Boolean = false
     ): Int {
         var bonus = 0
         if (spanLength >= 2) {
             bonus += 5_500 * (spanLength - 1)
         }
         if (isStart) {
-            if (pronouns.contains(curr.text)) bonus += 1_500
+            if (pronouns.contains(curr.text)) {
+                bonus += 1_500
+            } else if (sentenceInitialConjunctives.contains(curr.text)) {
+                bonus += 1_400
+            }
+        }
+        if (isEnd && spanLength == 1) {
+            if (sentenceFinalParticles.contains(curr.text)) {
+                bonus += 1_550
+            } else if (curr.text == "在" && (curr.fwTag == "{leq/laq}" || curr.reading == "leq")) {
+                bonus -= 900
+            }
         }
         if (prev != null) {
             if (pronouns.contains(prev.text)) {
@@ -3294,6 +3659,7 @@ class NaviLexiconEngine(
             }
             if (progressiveMarkers.contains(prev.text) &&
                 !progressiveMarkers.contains(curr.text) &&
+                !pureAdverbsIncompatibleWithDegree.contains(curr.text) &&
                 (commonPredicates.contains(curr.text) || transitivePredicates.contains(curr.text) || interrogativeWords.contains(curr.text))
             ) {
                 bonus += 3_600
@@ -3305,13 +3671,37 @@ class NaviLexiconEngine(
                 bonus += 3_400
                 if (wuPronouns.contains(curr.text)) bonus += 500
             }
-            if (degreeAndNegationAdverbs.contains(prev.text) &&
-                (commonPredicates.contains(curr.text) || transitivePredicates.contains(curr.text))
-            ) {
-                bonus += 2_600
+            if (!isEnd && transitivePredicates.contains(prev.text) && classifiers.contains(curr.text)) {
+                bonus += 5_600
             }
-            if (determinersAndNumerals.contains(prev.text) && classifiers.contains(curr.text)) {
-                bonus += 2_500
+            if (pureDegreeAdverbs.contains(prev.text)) {
+                if (qualitativeAdjectives.contains(curr.text)) {
+                    bonus += 2_900
+                } else if (pureAdverbsIncompatibleWithDegree.contains(curr.text)) {
+                    bonus -= 2_200
+                } else if (!isEnd && (commonPredicates.contains(curr.text) || transitivePredicates.contains(curr.text))) {
+                    bonus += 1_800
+                }
+            } else if (degreeAndNegationAdverbs.contains(prev.text)) {
+                if (qualitativeAdjectives.contains(curr.text)) {
+                    bonus += 2_600
+                } else if (commonPredicates.contains(curr.text) || transitivePredicates.contains(curr.text)) {
+                    bonus += 2_600
+                }
+            }
+            val prevChars = prev.text.toCodePointStrings()
+            val prevTail = if (prevChars.size >= 2) prevChars.last() else prev.text
+            if (complementTakingVerbs.contains(prev.text) || complementTakingVerbs.contains(prevTail)) {
+                if (curr.text == "得" && !isEnd) {
+                    bonus += 2_750
+                } else if (complementMarkers.contains(curr.text) && curr.text != "得") {
+                    bonus += 1_850
+                }
+            }
+            if ((determinersAndNumerals.contains(prev.text) || determinersAndNumerals.contains(prevTail)) &&
+                classifiers.contains(curr.text)
+            ) {
+                bonus += 2_650
                 if (curr.fwTag == "{gheq}") {
                     val prefClf = _options.preferredVariants["{gheq}（量詞）"]
                         ?: defaultWritingByTag["{gheq}（量詞）"] ?: "個"
@@ -3325,11 +3715,14 @@ class NaviLexiconEngine(
     private fun sentencePaths(tokens: List<Syllabifier.Token>, toneReqs: List<ToneRequirement> = emptyList()): List<SentencePath> {
         val count = tokens.size
         if (count < 1) return emptyList()
-        val pathKey = tokens.joinToString("'") { "${it.kind}:${it.text}" } + toneCacheSuffix(toneReqs)
+        val prevCtx = effectivePreviousContext
+        val ctxSuffix = prevCtx?.let { "|ctx:$it" } ?: ""
+        val pathKey = tokens.joinToString("'") { "${it.kind}:${it.text}" } + toneCacheSuffix(toneReqs) + ctxSuffix
         sentencePathsCache.get(pathKey)?.let { return it }
 
         val maxWordTokens = 6
-        val beamSize = 3
+        val beamSize = 5
+
         val best = Array(count + 1) { ArrayList<SentencePath>() }
         best[0].add(SentencePath(0, emptyList()))
 
@@ -3339,17 +3732,38 @@ class NaviLexiconEngine(
                 if (i + k > count) break
                 val spanTokens = tokens.subList(i, i + k)
                 val spanReqs = if (toneReqs.size == count) toneReqs.subList(i, i + k) else emptyList()
-                val topEntries = wordsForTokens(spanTokens, spanReqs, 3)
+                val allSyllables = spanTokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
+                val recallLimit = if (allSyllables) (if (k == 1) 20 else 5) else 3
+                val topEntries = wordsForTokens(spanTokens, spanReqs, recallLimit)
                 if (topEntries.isEmpty()) continue
+                val candidatePool = if (allSyllables) topEntries else topEntries.take(2)
+                val isStart = i == 0
+                val isEnd = i + k == count
                 for (base in best[i]) {
-                    for (entry in topEntries.take(2)) {
+                    var bestStep1: Pair<Int, Entry>? = null
+                    var bestStep2: Pair<Int, Entry>? = null
+                    for (entry in candidatePool) {
                         val s = base.score + entry.score - segmentPenalty + contextBonus(
                             prev = base.parts.lastOrNull(),
                             curr = entry,
                             spanLength = k,
-                            isStart = i == 0
+                            isStart = isStart,
+                            isEnd = isEnd
                         )
-                        best[i + k].add(SentencePath(s, base.parts + entry))
+                        if (bestStep1 == null || s > bestStep1.first) {
+                            bestStep2 = bestStep1
+                            bestStep1 = s to entry
+                        } else if (bestStep2 == null || s > bestStep2.first) {
+                            bestStep2 = s to entry
+                        }
+                    }
+                    for (chosen in listOfNotNull(bestStep1, bestStep2)) {
+                        best[i + k].add(
+                            SentencePath(
+                                score = chosen.first,
+                                parts = base.parts + chosen.second
+                            )
+                        )
                     }
                 }
                 if (best[i + k].size > beamSize) {
@@ -3369,7 +3783,7 @@ class NaviLexiconEngine(
             }
         }
 
-        val sortedPaths = best[count].sortedByDescending { it.score }
+        val sortedPaths = best[count].sortedByDescending { it.score }.take(3)
         sentencePathsCache.set(sortedPaths, forKey = pathKey, cost = sortedPaths.sumOf { it.parts.size })
         return sortedPaths
     }
@@ -3391,10 +3805,7 @@ class NaviLexiconEngine(
                 var bestScore = Int.MIN_VALUE
                 val defaultEnds = defaultTokens.map { it.end }
                 for (alt in alternatives) {
-                    if (alt.any {
-                            Wugniu.isDisallowedSyllable(it.text, _options.distinguishesTsiedoe, _options.accent, _options.usesAffricateShorthand, _options.scheme)
-                        }
-                    ) {
+                    if (alt.any { isDisallowedInputSyllable(it.text) }) {
                         continue
                     }
                     val altReqs = toneRequirements(alt, p.tone1Ends)
@@ -3449,22 +3860,37 @@ class NaviLexiconEngine(
     private fun computeMandarinWordsForTokensUncached(tokens: List<Syllabifier.Token>, limit: Int): List<MandarinPart> {
         val k = tokens.size
         val allComplete = tokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
+        val hasEnabledDomains = _options.enabledDomains.isNotEmpty()
+        val domainClause = mandarinDomainSQLClause()
 
         if (allComplete) {
             val key = tokens.joinToString("") { it.text }
             val exactLimit = if (k == 1) max(limit * 2, 256) else max(limit * 2, 48)
-            val seen = HashSet<String>()
+            val byText = HashMap<String, MandarinPart>()
             val ordered = ArrayList<MandarinPart>()
             db.query(
-                "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE replace(pinyin, ' ', '') = ? ORDER BY score DESC LIMIT ?",
+                "SELECT text, COALESCE(simp, text), pinyin, score, domain FROM mandarin WHERE replace(pinyin, ' ', '') = ? ${if (k == 1) "AND domain IS NULL" else domainClause} ORDER BY score DESC LIMIT ?",
                 listOf(SQLiteDatabase.Value.Text(key), SQLiteDatabase.Value.IntVal(exactLimit))
             ) { row ->
                 val t = row.string(0)
                 val py = row.string(2)
                 if (py.split(" ").count { it.isNotEmpty() } != k) return@query
-                if (seen.add(t)) {
-                    ordered.add(MandarinPart(t, row.string(1), py, row.int(3)))
+                val sc = filterAndScoreMandarinDomain(score = row.int(3), domain = row.optionalString(4))
+                    ?: return@query
+                val part = MandarinPart(t, row.string(1), py, sc)
+                val existing = byText[t]
+                if (existing != null) {
+                    if (sc > existing.score) {
+                        byText[t] = part
+                    }
+                } else {
+                    byText[t] = part
+                    ordered.add(part)
                 }
+            }
+            if (hasEnabledDomains && k >= 2) {
+                val sorted = byText.values.sortedByDescending { it.score }
+                return if (sorted.size > limit) sorted.take(limit) else sorted
             }
             return if (ordered.size > limit) ordered.take(limit) else ordered
         }
@@ -3476,7 +3902,7 @@ class NaviLexiconEngine(
             val firstChar = prefix.firstOrNull()?.toString() ?: ""
             if (prefix.length == 1 && firstChar.isNotEmpty()) {
                 db.query(
-                    "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE initials = ? ORDER BY score DESC LIMIT ?",
+                    "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE initials = ? AND domain IS NULL ORDER BY score DESC LIMIT ?",
                     listOf(SQLiteDatabase.Value.Text(firstChar), SQLiteDatabase.Value.IntVal(max(limit * 2, 128)))
                 ) { row ->
                     val t = row.string(0)
@@ -3487,7 +3913,7 @@ class NaviLexiconEngine(
                 }
             } else {
                 db.query(
-                    "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE replace(pinyin, ' ', '') >= ? AND replace(pinyin, ' ', '') < ? ORDER BY score DESC LIMIT ?",
+                    "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE replace(pinyin, ' ', '') >= ? AND replace(pinyin, ' ', '') < ? AND domain IS NULL ORDER BY score DESC LIMIT ?",
                     listOf(
                         SQLiteDatabase.Value.Text(prefix),
                         SQLiteDatabase.Value.Text("$prefix{"),
@@ -3510,7 +3936,7 @@ class NaviLexiconEngine(
             val prefixKey = tokens.joinToString("") { it.text }
             val byText = HashMap<String, MandarinPart>()
             db.query(
-                "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE replace(pinyin, ' ', '') >= ? AND replace(pinyin, ' ', '') < ? ORDER BY score DESC LIMIT ?",
+                "SELECT text, COALESCE(simp, text), pinyin, score, domain FROM mandarin WHERE replace(pinyin, ' ', '') >= ? AND replace(pinyin, ' ', '') < ? $domainClause ORDER BY score DESC LIMIT ?",
                 listOf(
                     SQLiteDatabase.Value.Text(prefixKey),
                     SQLiteDatabase.Value.Text("$prefixKey{"),
@@ -3519,8 +3945,9 @@ class NaviLexiconEngine(
             ) { row ->
                 val t = row.string(0)
                 val py = row.string(2)
-                val sc = row.int(3)
                 if (!matchesMandarinTokens(tokens, py)) return@query
+                val sc = filterAndScoreMandarinDomain(score = row.int(3), domain = row.optionalString(4))
+                    ?: return@query
                 val cur = byText[t]
                 if (cur == null || sc > cur.score) {
                     byText[t] = MandarinPart(t, row.string(1), py, sc)
@@ -3535,13 +3962,14 @@ class NaviLexiconEngine(
             if (initKey.length != k) return emptyList()
             val byText = HashMap<String, MandarinPart>()
             db.query(
-                "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE initials = ? ORDER BY score DESC LIMIT ?",
+                "SELECT text, COALESCE(simp, text), pinyin, score, domain FROM mandarin WHERE initials = ? $domainClause ORDER BY score DESC LIMIT ?",
                 listOf(SQLiteDatabase.Value.Text(initKey), SQLiteDatabase.Value.IntVal(max(limit * 8, 192)))
             ) { row ->
                 val t = row.string(0)
                 val py = row.string(2)
-                val sc = row.int(3)
                 if (!matchesMandarinTokens(tokens, py)) return@query
+                val sc = filterAndScoreMandarinDomain(score = row.int(3), domain = row.optionalString(4))
+                    ?: return@query
                 val cur = byText[t]
                 if (cur == null || sc > cur.score) {
                     byText[t] = MandarinPart(t, row.string(1), py, sc)
@@ -3557,7 +3985,7 @@ class NaviLexiconEngine(
     private fun mandarinSentencePaths(tokens: List<Syllabifier.Token>): List<MandarinPath> {
         val count = tokens.size
         if (count !in 2..12) return emptyList()
-        val maxSpan = min(4, count)
+        val maxSpan = min(6, count)
         val beamSize = 3
         val best = Array(count + 1) { ArrayList<MandarinPath>() }
         best[0].add(MandarinPath(0, emptyList()))
@@ -3921,7 +4349,7 @@ class NaviLexiconEngine(
             else -> false
         }
 
-        if (opts.enhancedTypoCorrection && wouldPromote) {
+        if (opts.usesEnhancedTypoCorrection && wouldPromote) {
             val secondDistinct = evaluated.drop(1).firstOrNull {
                 it.primaryCandidate.reading != best.primaryCandidate.reading &&
                     it.primaryCandidate.text != best.primaryCandidate.text &&
@@ -3988,6 +4416,9 @@ class NaviLexiconEngine(
         limit: Int,
         touchSamples: Map<Int, KeyTouchSample> = emptyMap()
     ): LookupResult {
+        if (_options.letterLayout == LetterLayout.T9 || input.any { it in '2'..'9' }) {
+            return computeMandarinT9ReverseLookup(input, limit)
+        }
         val p = ParsedInput(input)
         val n = p.letters.size
         if (n <= 0) return LookupResult()
@@ -4018,12 +4449,16 @@ class NaviLexiconEngine(
 
         var out = ArrayList<Candidate>()
         val seen = HashSet<String>()
+        val mandarinTriggers = ArrayList<String>()
         var literalExactTopScore = 0
         var pinnedHeadCount = 1
 
-        fun add(c: Candidate) {
+        fun add(c: Candidate, trigger: Boolean = false) {
             if (seen.add(c.text)) {
                 out.add(c)
+                if (trigger && mandarinTriggers.size < 4) {
+                    mandarinTriggers.add(c.traditionalText)
+                }
             }
         }
 
@@ -4035,15 +4470,26 @@ class NaviLexiconEngine(
             kind = CandidateKind.Mandarin
         )
 
+        val domainClause = mandarinDomainSQLClause()
+        val hasEnabledDomains = _options.enabledDomains.isNotEmpty()
         if (allComplete) {
-            val exactLimit = if (tokens.size == 1) max(limit, 256) else 24
+            val exactLimit = if (tokens.size == 1) max(limit, 256) else if (hasEnabledDomains) 48 else 24
+            val exactParts = ArrayList<MandarinPart>()
             db.query(
-                "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE replace(pinyin, ' ', '') = ? ORDER BY score DESC LIMIT ?",
+                "SELECT text, COALESCE(simp, text), pinyin, score, domain FROM mandarin WHERE replace(pinyin, ' ', '') = ? ${if (tokens.size == 1) "AND domain IS NULL" else domainClause} ORDER BY score DESC LIMIT ?",
                 listOf(SQLiteDatabase.Value.Text(whole), SQLiteDatabase.Value.IntVal(exactLimit))
             ) { row ->
-                val part = MandarinPart(row.string(0), row.string(1), row.string(2), row.int(3))
+                val sc = filterAndScoreMandarinDomain(score = row.int(3), domain = row.optionalString(4))
+                    ?: return@query
+                exactParts.add(MandarinPart(row.string(0), row.string(1), row.string(2), sc))
+            }
+            if (hasEnabledDomains && tokens.size >= 2) {
+                exactParts.sortByDescending { it.score }
+            }
+            val cap = if (tokens.size == 1) max(limit, 256) else 24
+            for (part in exactParts.take(cap)) {
                 literalExactTopScore = max(literalExactTopScore, part.score)
-                add(makeMandarinCandidate(part, fullRaw))
+                add(makeMandarinCandidate(part, fullRaw), trigger = true)
             }
         } else if (tokens.isNotEmpty()) {
             val tokenLimit = if (tokens.size == 1) max(limit, 256) else 20
@@ -4053,7 +4499,7 @@ class NaviLexiconEngine(
                 literalExactTopScore = max(literalExactTopScore, max(0, parts[0].score - 2_800 * nonSylCount))
             }
             for (part in parts) {
-                add(makeMandarinCandidate(part, fullRaw))
+                add(makeMandarinCandidate(part, fullRaw), trigger = tokens.size >= 2)
             }
         }
 
@@ -4064,7 +4510,7 @@ class NaviLexiconEngine(
                     val text = path.parts.joinToString("") { if (opts.script == ScriptOutput.SIMPLIFIED) it.simp else it.text }
                     val trad = path.parts.joinToString("") { it.text }
                     val py = path.parts.joinToString(" ") { it.pinyin }
-                    add(Candidate(text = text, traditionalText = trad, reading = py, matchedInput = fullRaw, kind = CandidateKind.Mandarin))
+                    add(Candidate(text = text, traditionalText = trad, reading = py, matchedInput = fullRaw, kind = CandidateKind.Mandarin), trigger = true)
                 }
             }
         }
@@ -4072,18 +4518,24 @@ class NaviLexiconEngine(
         if (n in 2..6 && tokens.size < n) {
             val initHits = ArrayList<MandarinPart>()
             db.query(
-                "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE initials = ? ORDER BY score DESC LIMIT 16",
-                listOf(SQLiteDatabase.Value.Text(whole))
+                "SELECT text, COALESCE(simp, text), pinyin, score, domain FROM mandarin WHERE initials = ? $domainClause ORDER BY score DESC LIMIT ?",
+                listOf(SQLiteDatabase.Value.Text(whole), SQLiteDatabase.Value.IntVal(if (hasEnabledDomains) 32 else 16))
             ) { row ->
                 val py = row.string(2)
                 if (py.split(" ").count { it.isNotEmpty() } != n) return@query
-                initHits.add(MandarinPart(row.string(0), row.string(1), py, row.int(3)))
+                val sc = filterAndScoreMandarinDomain(score = row.int(3), domain = row.optionalString(4))
+                    ?: return@query
+                initHits.add(MandarinPart(row.string(0), row.string(1), py, sc))
             }
-            for (part in initHits) {
-                add(makeMandarinCandidate(part, fullRaw))
+            if (hasEnabledDomains) {
+                initHits.sortByDescending { it.score }
+            }
+            for ((i, part) in initHits.take(16).withIndex()) {
+                add(makeMandarinCandidate(part, fullRaw), trigger = i == 0)
             }
         }
 
+        var didPromoteLattice = false
         if (n in 2..24) {
             val latticeOutcome = evaluateMandarinFuzzyLattice(
                 parsed = p,
@@ -4094,15 +4546,17 @@ class NaviLexiconEngine(
             )
             if (latticeOutcome != null) {
                 if (latticeOutcome.promotesToPrimary) {
+                    didPromoteLattice = true
                     activeTokens = latticeOutcome.primaryTokens
-                    val literalAsItIs = out.firstOrNull()
+                    val literalAsItIs = out.firstOrNull { !it.isEmoji }
                     val existingSnapshot = out.toList()
                     out.clear()
                     seen.clear()
-                    add(latticeOutcome.primaryCandidate)
+                    mandarinTriggers.clear()
+                    add(latticeOutcome.primaryCandidate, trigger = true)
                     val second = latticeOutcome.secondaryDistinctCandidate
                     if (second != null) {
-                        add(second)
+                        add(second, trigger = true)
                         if (literalAsItIs != null) add(literalAsItIs)
                     } else if (literalAsItIs != null) {
                         add(literalAsItIs)
@@ -4123,7 +4577,7 @@ class NaviLexiconEngine(
                                 this.addAll(tail)
                             }
                         }
-                        val fullMatchCount = out.takeWhile { it.matchedInput == fullRaw }.size
+                        val fullMatchCount = out.takeWhile { it.matchedInput == fullRaw && !it.isEmoji }.size
                         val insertAt = if (literalExactTopScore >= 6_000 && !latticeOutcome.usedTouchSample) {
                             min(max(1, min(fullMatchCount, 2)), out.size)
                         } else {
@@ -4132,6 +4586,7 @@ class NaviLexiconEngine(
                         out.addAll(insertAt, fresh)
                         for (c in fresh) {
                             seen.add(c.text)
+                            if (mandarinTriggers.size < 4) mandarinTriggers.add(c.traditionalText)
                         }
                         pinnedHeadCount = max(pinnedHeadCount, min(insertAt + fresh.size, out.size))
                     }
@@ -4337,7 +4792,7 @@ class NaviLexiconEngine(
 
         for (i in 0 until m) {
             if (bestScore[i] <= Int.MIN_VALUE / 8) continue
-            val maxK = min(4, m - i)
+            val maxK = min(6, m - i)
             for (k in 1..maxK) {
                 val sub = chars.subList(i, i + k).joinToString("")
                 val hits = queryExactEntryReadingsLocked(sub)
@@ -4411,19 +4866,29 @@ class NaviLexiconEngine(
         val best = Array(count + 1) { ArrayList<MandarinPath>() }
         best[0].add(MandarinPath(0, emptyList()))
 
+        val domainClause = mandarinDomainSQLClause()
+        val hasEnabledDomains = _options.enabledDomains.isNotEmpty()
         for (i in 0 until count) {
             if (best[i].isEmpty()) continue
             for (k in 1..maxSpan) {
                 if (i + k > count) break
                 val key = syllables.subList(i, i + k).joinToString("")
-                val items = ArrayList<MandarinPart>(2)
+                var items = ArrayList<MandarinPart>(2)
                 db.query(
-                    "SELECT text, COALESCE(simp, text), pinyin, score FROM mandarin WHERE replace(pinyin, ' ', '') = ? ORDER BY score DESC LIMIT 2",
-                    listOf(SQLiteDatabase.Value.Text(key))
+                    "SELECT text, COALESCE(simp, text), pinyin, score, domain FROM mandarin WHERE replace(pinyin, ' ', '') = ? ${if (k == 1) "AND domain IS NULL" else domainClause} ORDER BY score DESC LIMIT ?",
+                    listOf(SQLiteDatabase.Value.Text(key), SQLiteDatabase.Value.IntVal(if (hasEnabledDomains && k >= 2) 8 else 2))
                 ) { row ->
                     val t = row.string(0)
                     if (t.codePointLen() == k) {
-                        items.add(MandarinPart(t, row.string(1), row.string(2), row.int(3)))
+                        val sc = filterAndScoreMandarinDomain(score = row.int(3), domain = row.optionalString(4))
+                            ?: return@query
+                        items.add(MandarinPart(t, row.string(1), row.string(2), sc))
+                    }
+                }
+                if (hasEnabledDomains && k >= 2 && items.size > 1) {
+                    items.sortByDescending { it.score }
+                    if (items.size > 2) {
+                        items = ArrayList(items.take(2))
                     }
                 }
                 if (items.isEmpty()) continue
@@ -4586,7 +5051,7 @@ class NaviLexiconEngine(
     }
 
     companion object {
-        private val mandarinStandaloneInitials: Set<String> = setOf(
+        internal val mandarinStandaloneInitials: Set<String> = setOf(
             "zh", "ch", "sh",
             "b", "p", "m", "f", "d", "t", "n", "l",
             "g", "k", "h", "j", "q", "x",
@@ -4614,7 +5079,7 @@ class NaviLexiconEngine(
             "弗撥", "撥了", "撥人家", "也撥", "是撥", "就撥", "沒撥", "撥拉篤"
         )
 
-        private val pronouns: Set<String> = setOf(
+        internal val pronouns: Set<String> = setOf(
             "儂", "𡢿", "我", "伊", "佢", "渠", "阿拉", "我拉", "伊拉", "佢拉", "渠拉", "㑚", "倷",
             "你", "他", "她", "它", "我們", "你們", "他們", "她們"
         )
@@ -4640,15 +5105,19 @@ class NaviLexiconEngine(
             "箇", "搿", "嗰", "格", "迭", "埃", "哀", "啥", "啥人", "哪能", "幾",
             "這個", "那個", "哪個", "這裏", "那裏", "哪裏"
         )
-        private val classifiers: Set<String> = setOf("個", "个", "嗰", "隻", "本", "雙", "家", "人", "樣", "點", "趟", "回", "塊", "件")
-        private val commonPredicates: Set<String> = setOf(
+        private val classifiers: Set<String> = setOf(
+            "個", "个", "嗰", "隻", "本", "雙", "家", "人", "樣", "點", "趟", "回", "塊", "件",
+            "記", "頓", "場", "陣", "聲", "口", "眼", "碗", "杯", "客", "盤", "瓶", "張", "條",
+            "頂", "部", "輛", "座", "間", "位", "種", "批", "套", "頁", "句", "封", "支", "顆"
+        )
+        internal val commonPredicates: Set<String> = setOf(
             "扗許", "勒海", "垃壗", "垃拉", "歡喜", "喜歡", "曉得", "知道", "認得", "認識",
             "是", "有", "好", "講", "說", "做", "幹", "去", "來", "要", "會", "能", "可以",
             "勿", "弗", "不", "覅", "不要", "嘸沒", "沒有", "喫", "吃", "喝", "看", "想", "買",
             "玩", "白相", "睏", "睏覺", "睡", "睡覺", "做什麼", "幹什麼", "做啥",
             "老", "很", "也", "都"
         )
-        private val transitivePredicates: Set<String> = setOf(
+        internal val transitivePredicates: Set<String> = setOf(
             "歡喜", "喜歡", "愛", "曉得", "知道", "認得", "認識", "尋", "找", "看", "望",
             "幫", "相幫", "撥", "畀", "給", "問", "講", "說", "做", "幹", "吃", "喫", "喝", "買", "玩",
             "罵", "打", "謝謝", "請", "叫", "等", "陪", "想", "要", "有", "是", "爲", "怕", "恨", "信", "相信"
@@ -4656,11 +5125,36 @@ class NaviLexiconEngine(
         private val degreeAndNegationAdverbs: Set<String> = setOf(
             "弗", "勿", "不", "老", "很", "蠻", "忒", "頂", "也", "都"
         )
+        private val pureDegreeAdverbs: Set<String> = setOf(
+            "老", "蠻", "忒", "頂", "邪氣", "交關", "真", "好", "實在", "非常", "特別"
+        )
+        private val qualitativeAdjectives: Set<String> = setOf(
+            "好", "冷", "熱", "靈", "大", "小", "多", "少", "快", "慢", "早", "晏", "貴", "便宜",
+            "近", "遠", "長", "短", "高", "低", "胖", "瘦", "新", "舊", "香", "鮮", "甜", "鹹",
+            "辣", "苦", "酸", "難", "對", "錯", "忙", "空", "累", "餓", "飽", "亮", "暗", "重", "輕",
+            "乾淨", "清爽", "適意", "寫意", "結棍", "靈光", "開心", "快活", "高興", "光火",
+            "好看", "好喫", "好吃", "好聽", "好玩", "好笑", "老卵", "老𡳞", "有腔調", "紮臺型",
+            "推板", "蹩腳", "恘", "齷齪", "難過", "傷心", "喫力", "要緊", "便當", "方便"
+        )
+        private val pureAdverbsIncompatibleWithDegree: Set<String> = setOf(
+            "更", "再", "又", "也", "都", "儕", "才", "就", "只", "剛", "偏", "卻"
+        )
+        private val complementTakingVerbs: Set<String> = setOf(
+            "講", "說", "做", "燒", "汏", "洗", "寫", "看", "走", "跑", "喫", "吃", "睏", "睡",
+            "記", "拿", "抓", "擺", "囥", "關", "開", "穿", "買", "賣", "學", "考", "拍", "唱",
+            "打", "罵", "笑", "哭", "氣", "嚇", "餓", "凍", "熱", "累", "忘", "忘記", "曉", "懂"
+        )
+        private val complementMarkers: Set<String> = setOf("得", "脫", "煞", "牢", "着", "好")
+        private val sentenceInitialConjunctives: Set<String> = setOf(
+            "如果", "假使", "其實", "因爲", "所以", "但是", "不過", "可是", "雖然", "既然", "原來", "難怪", "怪弗得", "怪勿得", "乃末"
+        )
+        private val sentenceFinalParticles: Set<String> = setOf(
+            "了", "哉", "伐", "𠲎", "否", "个", "咾", "罷", "吧", "啊", "呀", "喔", "呢", "哇", "末", "朆"
+        )
         private val determinersAndNumerals: Set<String> = setOf(
             "箇", "搿", "嗰", "格", "迭", "埃", "哀", "伊", "這", "那", "哪", "啥", "幾",
-            "一", "兩", "二", "三", "四", "五", "六", "七", "八", "九", "十"
+            "一", "兩", "二", "三", "四", "五", "六", "七", "八", "九", "十", "半", "每", "各"
         )
-
         private val standaloneColloquialReading: Map<String, String> = mapOf(
             "問" to "men",
             "大" to "du",
@@ -4675,6 +5169,35 @@ class NaviLexiconEngine(
             "貴" to "ciu"
         )
 
+        internal val singleCharMandarinFunctionTriggers: Set<String> = setOf(
+            "給", "你", "您", "他", "她", "它", "的", "不", "沒", "別", "嗎", "很", "這", "那", "誰", "在"
+        )
+
+        private val safeSingleCharTriggers: Set<String> = setOf(
+            "你", "您", "他", "她", "它", "這", "那", "不", "別", "給", "的", "嗎", "很", "誰"
+        )
+
+        private val progressiveFollowChars: Set<String> = setOf(
+            "做", "幹", "看", "吃", "玩", "睡", "忙", "等", "想", "說", "聽", "寫", "讀", "走", "跑", "笑", "哭", "找"
+        )
+
+        private val protectedNonCompositionalWords: Set<String> = setOf(
+            "嘸沒", "嘸末", "無沒", "扗許", "勒海", "在海", "在許", "垃壗", "勒壗", "來海", "辣海",
+            "扗居", "勒該", "在居", "垃垓", "垃該", "扗該", "來該", "辣蓋", "垃拉", "勒拉", "在扗", "辣辣",
+            "扗丄", "勒浪", "拉浪", "來浪", "辣浪", "垃埌",
+            "不過", "不同", "不但", "不僅", "不管", "不論", "不如", "不妨", "不料", "不必", "不足", "不斷",
+            "不滿", "不利", "不便", "不良", "不法", "不見", "不見得", "不得已", "不至於", "不可", "不平", "不安",
+            "不朽", "不屈", "不毛", "不軌", "不倫", "不諱", "不遜", "不羈", "不測", "不果", "不齒", "不二",
+            "不公", "不仁", "不義", "不孝", "不忠", "不貞", "不潔", "不祥", "不吉", "不雅", "不妥", "不當", "不適",
+            "不支", "不濟", "不力", "不備", "不周", "不敷", "不遂", "不逞", "不睦", "不和", "不合", "不屑", "不恥",
+            "不惜", "不顧", "不計", "不拘", "不限", "不定", "不一", "不日", "不久", "不時", "不常", "不曾", "不再",
+            "不復", "不單", "不光", "不只", "不止", "不外", "不外乎", "不無", "不乏", "不免", "不凡", "不俗", "不菲", "不淺",
+            "不倒翁", "不夜城", "不動產", "不銹鋼", "不等式", "不速之客", "不可思議",
+            "目的", "的確", "標的", "的士", "有的", "吉他", "其他", "利他", "排他", "無他",
+            "在乎", "在於", "存在", "自在", "實在", "現在", "正在", "在家", "在場", "在校", "在職", "在世", "在座", "在線", "在內", "在外",
+            "沒收", "沒落", "淹沒", "出沒", "埋沒", "吞沒", "罰沒", "古玩", "玩笑", "玩具", "玩偶", "吃力", "吃虧", "吃驚", "吃香"
+        )
+
         private fun formatPreedit(
             tokens: List<Syllabifier.Token>,
             parsed: ParsedInput,
@@ -4686,7 +5209,12 @@ class NaviLexiconEngine(
                 for ((idx, tok) in tokens.withIndex()) {
                     if (idx > 0) {
                         val prevEnd = tokens[idx - 1].end
-                        out.append(if (parsed.apostropheEnds.contains(prevEnd)) '\'' else ' ')
+                        val cnt = parsed.apostropheCounts[prevEnd] ?: 0
+                        if (cnt > 0) {
+                            repeat(cnt) { out.append('\'') }
+                        } else {
+                            out.append(' ')
+                        }
                     }
                     var piece = if (tok.start >= 0 && tok.end <= parsed.letters.size && tok.start < tok.end) {
                         parsed.letterString(tok.start, tok.end)
@@ -4698,8 +5226,9 @@ class NaviLexiconEngine(
                     }
                     out.append(piece)
                 }
-                if (parsed.apostropheEnds.contains(parsed.letters.size)) {
-                    out.append('\'')
+                val tailCnt = parsed.apostropheCounts[parsed.letters.size] ?: 0
+                if (tailCnt > 0) {
+                    repeat(tailCnt) { out.append('\'') }
                 }
                 return out.toString()
             }
@@ -4709,13 +5238,14 @@ class NaviLexiconEngine(
                 fallbackSeg.syllables + fallbackSeg.trailingPartial
             }
             var out = list.joinToString(" ")
-            if (parsed.apostropheEnds.contains(parsed.letters.size)) {
-                out += "'"
+            val tailCnt = parsed.apostropheCounts[parsed.letters.size] ?: 0
+            if (tailCnt > 0) {
+                out += "'".repeat(tailCnt)
             }
             return out
         }
 
-        private fun toneCacheSuffix(reqs: List<ToneRequirement>): String {
+        internal fun toneCacheSuffix(reqs: List<ToneRequirement>): String {
             if (reqs.isEmpty() || reqs.all { it == ToneRequirement.ANY }) return ""
             return "|t:" + reqs.joinToString("") { it.rawValue.toString() }
         }

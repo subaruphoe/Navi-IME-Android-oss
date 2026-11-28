@@ -46,12 +46,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.noadiah.navi.open.core.EngineOptions
+import org.noadiah.navi.open.core.LexiconEntry
 import org.noadiah.navi.open.core.NaviI18n
 import org.noadiah.navi.open.core.NaviLexiconEngine
 import org.noadiah.navi.open.core.SampleLexiconEngine
 import org.noadiah.navi.open.core.ScriptOutput
 import org.noadiah.navi.open.core.Wugniu
 import org.noadiah.navi.open.data.NaviRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * 試打頁：對齊 iOS `OtherTabs.swift` `TryoutView`，提供自動聚焦之圓角多行輸入區以喚起系統鍵盤試打。
@@ -156,39 +160,52 @@ fun LexiconBrowserView(
         onDispose { (engine as? AutoCloseable)?.close() }
     }
 
-    val results = remember(query, script, settingsRevision) {
-        val opts = EngineOptions.load().copy(script = script)
-        when (engine) {
-            is NaviLexiconEngine -> {
-                engine.options = opts
-                engine.searchLexicon(query, limit = 150)
-            }
-            is SampleLexiconEngine -> {
-                val entries = engine.entries.map { e ->
-                    e.copy(
-                        reading = Wugniu.displayReading(
-                            reading = e.reading,
-                            distinguishesTsiedoe = opts.distinguishesTsiedoe,
-                            accent = opts.accent,
-                            scheme = opts.scheme,
-                            checkedToneCoda = opts.checkedToneCoda,
-                            text = e.text
-                        )
-                    )
-                }
-                if (query.isBlank()) {
-                    entries
-                } else {
-                    val q = query.trim().lowercase()
-                    entries.filter {
-                        it.text.contains(query) ||
-                            it.reading.replace(" ", "").startsWith(q) ||
-                            (it.comment?.contains(query) == true)
-                    }
-                }
-            }
-            else -> emptyList()
+    var results by remember { mutableStateOf<List<LexiconEntry>>(emptyList()) }
+    var hasLoadedOnce by remember { mutableStateOf(false) }
+
+    LaunchedEffect(query, script, settingsRevision, engine) {
+        if (hasLoadedOnce && query.isNotEmpty()) {
+            delay(180L)
         }
+        val targetQuery = query
+        val opts = EngineOptions.load().copy(script = script)
+        val computed = withContext(Dispatchers.IO) {
+            synchronized(engine) {
+                when (engine) {
+                    is NaviLexiconEngine -> {
+                        engine.options = opts
+                        engine.searchLexicon(targetQuery, limit = 150)
+                    }
+                    is SampleLexiconEngine -> {
+                        val entries = engine.entries.map { e ->
+                            e.copy(
+                                reading = Wugniu.displayReading(
+                                    reading = e.reading,
+                                    distinguishesTsiedoe = opts.distinguishesTsiedoe,
+                                    accent = opts.accent,
+                                    scheme = opts.scheme,
+                                    checkedToneCoda = opts.checkedToneCoda,
+                                    text = e.text
+                                )
+                            )
+                        }
+                        if (targetQuery.isBlank()) {
+                            entries
+                        } else {
+                            val q = targetQuery.trim().lowercase()
+                            entries.filter {
+                                it.text.contains(targetQuery) ||
+                                    it.reading.replace(" ", "").startsWith(q) ||
+                                    (it.comment?.contains(targetQuery) == true)
+                            }
+                        }
+                    }
+                    else -> emptyList()
+                }
+            }
+        }
+        results = computed
+        hasLoadedOnce = true
     }
 
     Scaffold(

@@ -7,7 +7,9 @@ import kotlin.concurrent.withLock
 import kotlin.math.min
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 文字輸出目標。鍵盤服務中由 `InputConnection` 封裝實作，測試與試打遊樂場中由 `BufferTextOutput` 實作。 */
@@ -86,6 +88,13 @@ class InputSession(
         val removedTouchSamples: Map<Int, KeyTouchSample>
     )
 
+    private data class LockedSyllableSnapshot(
+        var prefixLength: Int,
+        val insertedLength: Int,
+        val originalDigits: String,
+        val remainingCountAfterLock: Int
+    )
+
     var onStateChanged: (() -> Unit)? = null
 
     /**
@@ -119,6 +128,9 @@ class InputSession(
     /** 對應 `selectedSegments` 每一次分段選詞當下的剩餘拼音長度與鄰鍵容錯快照，供退格撤銷選字時無損還原。 */
     private val segmentSnapshots = mutableListOf<SelectedSegmentSnapshot>()
 
+    /** 九鍵點選頂部讀音鎖定後的退格還原快照棧。 */
+    private val syllableLockSnapshots = mutableListOf<LockedSyllableSnapshot>()
+
     var selectedSegments: List<Candidate> = emptyList()
         private set(value) {
             field = value
@@ -126,6 +138,22 @@ class InputSession(
         }
 
     var candidates: List<Candidate> = emptyList()
+        private set
+
+    /** 九鍵組字時頂部橫向「選讀音列」的可選拼音／單字母項（26 鍵模式下為空）。 */
+    var syllableOptions: List<SyllableOption> = emptyList()
+        private set
+
+    /** 獨立布林觀察屬性：僅在可選讀音「有無」翻轉時寫入。 */
+    var hasSyllableOptions: Boolean = false
+        private set
+
+    /** 九鍵模式下是否處於「選拼音」聚焦高亮態（由左下角「選拼音」鍵切換／循環選取）。 */
+    var isSelectingSyllable: Boolean = false
+        private set
+
+    /** 「選拼音」聚焦態下當前高亮的讀音索引。 */
+    var highlightedSyllableIndex: Int = 0
         private set
 
     var isComposing: Boolean = false
@@ -198,6 +226,132 @@ class InputSession(
     val inlinePreeditText: String
         get() = preeditSelectedText + preeditReading
 
+    /** 當前組字查詢應參考的前文語義上下文：若正在分段選詞，優先採用剛揀定的前綴片段；否則採用上一輪已上屏詞。 */
+    private val activeComposingContext: String?
+        get() {
+            val lastSeg = selectedSegments.lastOrNull { !it.isEmoji && it.traditionalText.isNotEmpty() }
+            if (lastSeg != null) return lastSeg.traditionalText
+            return lastCommittedTraditional.ifEmpty { null }
+        }
+
+    /** 九鍵模式輸入單個數字編碼鍵（`"2".."9"`）。 */
+    fun typeT9Digit(digit: String) {
+        if (digit.length != 1 || digit[0] !in '2'..'9') {
+            insertLiteral(digit)
+            return
+        }
+        ClipboardHistoryStore.shared.notifyTypingActivity()
+        canUndoLastCommitMemory = false
+        isSelectingSyllable = false
+        highlightedSyllableIndex = 0
+        (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
+        rawInput += digit
+        refresh()
+        onStateChanged?.invoke()
+    }
+
+    /** 九鍵模式雙指重疊快打時一次性提交多個數字鍵（`"2".."9"`）。 */
+    fun typeT9DigitBatch(digits: List<String>) {
+        if (digits.size <= 1) {
+            digits.firstOrNull()?.let { typeT9Digit(it) }
+            return
+        }
+        if (!digits.all { it.length == 1 && it[0] in '2'..'9' }) {
+            for (d in digits) typeT9Digit(d)
+            return
+        }
+        ClipboardHistoryStore.shared.notifyTypingActivity()
+        canUndoLastCommitMemory = false
+        isSelectingSyllable = false
+        highlightedSyllableIndex = 0
+        (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
+        rawInput += digits.joinToString("")
+        refresh()
+        onStateChanged?.invoke()
+    }
+
+    /** 九鍵組字中點選頂部橫向「選讀音列」的某個拼音／單字母項：將首段未鎖定數字替換為明確讀音並插入 `'` 邊界。 */
+    fun selectSyllableOption(option: SyllableOption) {
+        if (!isComposing) return
+        ClipboardHistoryStore.shared.notifyTypingActivity()
+        canUndoLastCommitMemory = false
+        if (!materializeSyllableLock(option)) return
+        refresh()
+        onStateChanged?.invoke()
+    }
+
+    private fun materializeSyllableLock(option: SyllableOption): Boolean {
+        if (option.consumedCount <= 0 || option.text.isEmpty()) return false
+        val firstDigitIdx = rawInput.indexOfFirst { it in '2'..'9' }
+        if (firstDigitIdx < 0) return false
+        val endIdx = min(rawInput.length, firstDigitIdx + option.consumedCount)
+        if (endIdx <= firstDigitIdx) return false
+
+        val originalDigits = rawInput.substring(firstDigitIdx, endIdx)
+        val prefix = rawInput.substring(0, firstDigitIdx)
+        var suffix = rawInput.substring(endIdx)
+        if (suffix.startsWith('\'')) {
+            suffix = suffix.substring(1)
+        }
+        val inserted = option.text + "'"
+        syllableLockSnapshots.add(
+            LockedSyllableSnapshot(
+                prefixLength = prefix.length,
+                insertedLength = inserted.length,
+                originalDigits = originalDigits,
+                remainingCountAfterLock = suffix.length
+            )
+        )
+        isSelectingSyllable = false
+        highlightedSyllableIndex = 0
+        rawInput = prefix + inserted + suffix
+        return true
+    }
+
+    private val activeHighlightedSyllableOption: SyllableOption?
+        get() {
+            if (!isSelectingSyllable || syllableOptions.isEmpty()) return null
+            if (highlightedSyllableIndex !in syllableOptions.indices) return null
+            return syllableOptions[highlightedSyllableIndex]
+        }
+
+    private fun previewInputForSyllableOption(option: SyllableOption): String? {
+        if (option.consumedCount <= 0 || option.text.isEmpty()) return null
+        val firstDigitIdx = rawInput.indexOfFirst { it in '2'..'9' }
+        if (firstDigitIdx < 0) return null
+        val endIdx = min(rawInput.length, firstDigitIdx + option.consumedCount)
+        if (endIdx <= firstDigitIdx) return null
+        val prefix = rawInput.substring(0, firstDigitIdx)
+        var suffix = rawInput.substring(endIdx)
+        if (suffix.startsWith('\'')) {
+            suffix = suffix.substring(1)
+        }
+        return prefix + option.text + "'" + suffix
+    }
+
+    private val effectiveLookupInput: String
+        get() {
+            val opt = activeHighlightedSyllableOption
+            if (opt != null) {
+                previewInputForSyllableOption(opt)?.let { return it }
+            }
+            return rawInput
+        }
+
+    /** 九鍵左下角「選拼音」鍵：首次按下聚焦高亮頂部首個讀音，再次按下循環切換至下一個讀音，並即時同步更新候選詞與內嵌預編輯。 */
+    fun toggleOrAdvanceSyllableSelection() {
+        if (!isComposing || syllableOptions.isEmpty()) return
+        ClipboardHistoryStore.shared.notifyTypingActivity()
+        if (!isSelectingSyllable) {
+            isSelectingSyllable = true
+            highlightedSyllableIndex = 0
+        } else {
+            highlightedSyllableIndex = (highlightedSyllableIndex + 1) % syllableOptions.size
+        }
+        refresh()
+        onStateChanged?.invoke()
+    }
+
     /** 輸入一個字符。小寫字母進入組字，其餘字符直接上屏（必要時先提交當前組字）。 */
     fun type(character: String, alternative: Char? = null) {
         val sample = if (alternative != null && alternative in 'a'..'z') {
@@ -213,8 +367,10 @@ class InputSession(
         ClipboardHistoryStore.shared.notifyTypingActivity()
         if (character == "´") {
             val last = rawInput.lastOrNull()
-            if (last != null && last in 'a'..'z') {
+            if (last != null && (last in 'a'..'z' || last in '2'..'9')) {
                 canUndoLastCommitMemory = false
+                isSelectingSyllable = false
+                highlightedSyllableIndex = 0
                 (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
                 rawInput += "´"
                 refresh()
@@ -224,8 +380,10 @@ class InputSession(
         }
         if (character.length == 1) {
             val c = character[0]
-            if (c in 'a'..'z' || (c == '\'' && rawInput.isNotEmpty() && !rawInput.endsWith('\'') && !rawInput.endsWith('´'))) {
+            if (c in 'a'..'z' || (c == '\'' && rawInput.isNotEmpty())) {
                 canUndoLastCommitMemory = false
+                isSelectingSyllable = false
+                highlightedSyllableIndex = 0
                 (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
                 val index = rawInput.length
                 if (touchSample != null && c != '\'' && (touchSample.alt1 != null || touchSample.alt2 != null)) {
@@ -293,13 +451,19 @@ class InputSession(
 
     fun deleteBackward() {
         ClipboardHistoryStore.shared.notifyTypingActivity()
+        isSelectingSyllable = false
+        highlightedSyllableIndex = 0
         val lastSeg = selectedSegments.lastOrNull()
         val snap = segmentSnapshots.lastOrNull()
+        val lockSnap = syllableLockSnapshots.lastOrNull()
         if (lastSeg != null && snap != null && rawInput.length <= snap.remainingInputCountAtSelection) {
             selectedSegments = selectedSegments.dropLast(1)
             segmentSnapshots.removeAt(segmentSnapshots.lastIndex)
             val restored = lastSeg.matchedInput
             val shift = restored.length
+            for (i in syllableLockSnapshots.indices) {
+                syllableLockSnapshots[i].prefixLength += shift
+            }
             val existingSamples = touchSamples.toMap()
             rawInput = restored + rawInput
             if (existingSamples.isNotEmpty() || snap.removedTouchSamples.isNotEmpty()) {
@@ -310,8 +474,18 @@ class InputSession(
                 }
             }
             refresh()
+        } else if (lockSnap != null &&
+            rawInput.length >= lockSnap.prefixLength + lockSnap.insertedLength &&
+            rawInput.length - (lockSnap.prefixLength + lockSnap.insertedLength) <= lockSnap.remainingCountAfterLock
+        ) {
+            syllableLockSnapshots.removeAt(syllableLockSnapshots.lastIndex)
+            val prefix = rawInput.substring(0, lockSnap.prefixLength)
+            val suffix = rawInput.substring(lockSnap.prefixLength + lockSnap.insertedLength)
+            rawInput = prefix + lockSnap.originalDigits + suffix
+            refresh()
         } else if (rawInput.isNotEmpty()) {
             rawInput = rawInput.dropLast(1)
+            syllableLockSnapshots.removeIf { it.prefixLength + it.insertedLength > rawInput.length }
             refresh()
         } else if (selectedSegments.isNotEmpty()) {
             val last = selectedSegments.last()
@@ -355,19 +529,27 @@ class InputSession(
         if (!isComposing) {
             output?.insert(candidate.text)
             onDidCommitSegments?.invoke(listOf(candidate))
-            recordCommittedTurn(
-                segments = listOf(candidate),
-                composed = null,
-                previousContext = lastCommittedTraditional.ifEmpty { null }
-            )
-            canUndoLastCommitMemory = true
-            lastCommittedTraditional = candidate.traditionalText
-            invalidatePendingLookup()
-            if (!isMandarinLookupMode) {
-                schedulePredictions(after = lastCommittedTraditional)
+            if (candidate.isEmoji) {
+                candidates = candidates.filter { it.id != candidate.id }
+            } else {
+                recordCommittedTurn(
+                    segments = listOf(candidate),
+                    composed = null,
+                    previousContext = lastCommittedTraditional.ifEmpty { null }
+                )
+                canUndoLastCommitMemory = true
+                lastCommittedTraditional = candidate.traditionalText
+                invalidatePendingLookup()
+                if (!isMandarinLookupMode) {
+                    schedulePredictions(after = lastCommittedTraditional, removing = null)
+                }
             }
             onStateChanged?.invoke()
             return
+        }
+
+        activeHighlightedSyllableOption?.let { highlightedOpt ->
+            materializeSyllableLock(highlightedOpt)
         }
 
         var c = candidate
@@ -376,6 +558,7 @@ class InputSession(
             c = candidates.firstOrNull { it.text == c.text && rawInput.startsWith(it.matchedInput) } ?: return
         }
 
+        val underlyingWord = candidates.firstOrNull { !it.isEmoji }?.traditionalText
         val prevScheduledCommit = lastCommittedTraditional.ifEmpty { null }
         val consumed = min(c.matchedInput.length, rawInput.length)
 
@@ -383,19 +566,20 @@ class InputSession(
             val allSegments = selectedSegments + c
             val finalText = allSegments.joinToString("") { it.text }
             val fullTraditional = allSegments.joinToString("") { it.traditionalText }
+            val contextWord = if (c.isEmoji) (underlyingWord ?: lastCommittedTraditional) else fullTraditional
             touchSamples.clear()
-            lastCommittedTraditional = fullTraditional
+            lastCommittedTraditional = contextWord
             commit(finalText)
             onDidCommitSegments?.invoke(allSegments)
 
-            val matchedSegments = allSegments.filter { it.matchedInput.isNotEmpty() }
+            val nonEmojiSegments = allSegments.filter { !it.isEmoji && it.matchedInput.isNotEmpty() }
             val lexEngine = engine as? NaviLexiconEngine
             val fullTradLen = fullTraditional.codePointLen()
             var composedCandidate: Candidate? = null
             if (!isMandarinLookupMode &&
                 allSegments.size >= 2 &&
                 fullTradLen in 2..5 &&
-                allSegments.none { it.kind != CandidateKind.Lexicon || it.reading.isEmpty() || it.containsFunctionWord } &&
+                allSegments.none { it.isEmoji || it.kind != CandidateKind.Lexicon || it.reading.isEmpty() || it.containsFunctionWord } &&
                 allSegments.all { lexEngine?.isFunctionWordCluster(it.traditionalText) != true } &&
                 lexEngine?.isFunctionWordCluster(fullTraditional) != true
             ) {
@@ -414,9 +598,9 @@ class InputSession(
                     )
                 }
             }
-            if (matchedSegments.isNotEmpty() || composedCandidate != null) {
+            if (nonEmojiSegments.isNotEmpty() || composedCandidate != null) {
                 recordCommittedTurn(
-                    segments = matchedSegments,
+                    segments = nonEmojiSegments,
                     composed = composedCandidate,
                     previousContext = prevScheduledCommit
                 )
@@ -425,7 +609,10 @@ class InputSession(
                 canUndoLastCommitMemory = false
             }
             if (!isMandarinLookupMode && deferredCommitBuffer == null && lastCommittedTraditional.isNotEmpty()) {
-                schedulePredictions(after = lastCommittedTraditional)
+                schedulePredictions(
+                    after = lastCommittedTraditional,
+                    removing = if (c.isEmoji) c.text else null
+                )
             }
         } else {
             val removedSamples = mutableMapOf<Int, KeyTouchSample>()
@@ -442,6 +629,14 @@ class InputSession(
                 touchSamples.putAll(shifted)
             }
             rawInput = rawInput.substring(consumed)
+            val updatedLocks = syllableLockSnapshots.mapNotNull { lockItem ->
+                if (lockItem.prefixLength < consumed) null
+                else lockItem.copy(prefixLength = lockItem.prefixLength - consumed)
+            }
+            syllableLockSnapshots.clear()
+            syllableLockSnapshots.addAll(updatedLocks)
+            isSelectingSyllable = false
+            highlightedSyllableIndex = 0
             segmentSnapshots.add(
                 SelectedSegmentSnapshot(
                     remainingInputCountAtSelection = rawInput.length,
@@ -454,9 +649,13 @@ class InputSession(
         onStateChanged?.invoke()
     }
 
-    /** 空格：組字中選首選，否則輸出空格。 */
+    /** 空格：九鍵選拼音聚焦態下鎖定當前高亮讀音；一般組字中選首選；否則輸出空格。 */
     fun space() {
         if (isComposing) {
+            if (isSelectingSyllable && highlightedSyllableIndex in syllableOptions.indices) {
+                selectSyllableOption(syllableOptions[highlightedSyllableIndex])
+                return
+            }
             commitBest()
         } else {
             canUndoLastCommitMemory = false
@@ -467,13 +666,12 @@ class InputSession(
         onStateChanged?.invoke()
     }
 
-    /** 回車：組字中按原文上屏拼音（若含「´」聲調標記則移至主元音，如 `thaon´` → `tháon`），否則換行。 */
+    /** 回車：組字中按原文上屏拼音（若含「´」聲調標記則移至主元音，如 `thaon´` → `tháon`；九鍵組字時輸出對應拼音字母），否則換行。 */
     fun returnKey() {
         canUndoLastCommitMemory = false
         if (isComposing) {
             val committedSegments = selectedSegments
-            val activeScheme = (engine as? NaviLexiconEngine)?.options?.scheme ?: RomanizationScheme.WUGNIU
-            val literalTail = Wugniu.formatRawInputWithTone(rawInput, activeScheme)
+            val literalTail = resolvedComposingRomanizationTail()
             lastCommittedTraditional = ""
             commit(preeditSelectedText + literalTail)
             if (committedSegments.isNotEmpty()) {
@@ -495,8 +693,7 @@ class InputSession(
         canUndoLastCommitMemory = false
         if (isComposing) {
             val committedSegments = selectedSegments
-            val activeScheme = (engine as? NaviLexiconEngine)?.options?.scheme ?: RomanizationScheme.WUGNIU
-            val formattedRaw = Wugniu.formatRawInputWithTone(rawInput, activeScheme)
+            val formattedRaw = resolvedComposingRomanizationTail()
             val literalTail = formattedRaw + "\n"
             val text = preeditSelectedText + formattedRaw + "\n"
             lastCommittedTraditional = ""
@@ -526,7 +723,7 @@ class InputSession(
         onStateChanged?.invoke()
     }
 
-    /** 收起上屏後的聯想候選（切回工具列）。 */
+    /** 收起上屏後的聯想候選與保留 Emoji（切回工具列）。 */
     fun clearPredictions() {
         if (isComposing) return
         invalidatePendingLookup()
@@ -539,6 +736,7 @@ class InputSession(
         if (!usesAsyncLookup || appending.isEmpty()) return
         val prospectiveInput = rawInput + appending
         val limit = candidateLimit
+        val context = activeComposingContext
         val samples = touchSamples.toMutableMap()
         if (touchSample != null && appending.length == 1) {
             samples[rawInput.length] = touchSample
@@ -550,9 +748,14 @@ class InputSession(
         engineQueue.execute {
             try {
                 if (box.latestGeneration != expectedGen || box.hasPendingQuery) return@execute
-                if (box.matchingPrefetch(prospectiveInput, limit, capturedSamples) != null) return@execute
-                val result = currentEngine.lookupCandidatesTouchSamples(prospectiveInput, limit, capturedSamples)
-                box.storePrefetch(result, prospectiveInput, limit, capturedSamples)
+                if (box.matchingPrefetch(prospectiveInput, limit, capturedSamples, context) != null) return@execute
+                val result = currentEngine.lookupCandidatesTouchSamples(
+                    input = prospectiveInput,
+                    limit = limit,
+                    touchSamples = capturedSamples,
+                    composingContext = context
+                )
+                box.storePrefetch(result, prospectiveInput, limit, capturedSamples, context)
             } catch (_: Throwable) {
             }
         }
@@ -597,12 +800,28 @@ class InputSession(
         lookupBox.clearPrefetch()
         rawInput = ""
         segmentSnapshots.clear()
+        syllableLockSnapshots.clear()
         selectedSegments = emptyList()
         candidates = emptyList()
+        syllableOptions = emptyList()
+        if (hasSyllableOptions) hasSyllableOptions = false
+        isSelectingSyllable = false
+        highlightedSyllableIndex = 0
         preeditReading = ""
         isMarking = false
         lastMarkedText = ""
         onStateChanged?.invoke()
+    }
+
+    /** 當宿主輸入框在外部被清空（例如用戶點擊搜尋框右側 `×` 清除鈕或切換至空白欄位）時，同步重置組字與標記狀態，不再向宿主回寫多餘的空 `markedText`。 */
+    fun handleExternalHostClear() {
+        isMarking = false
+        lastMarkedText = ""
+        deferredCommitBuffer = null
+        canUndoLastCommitMemory = false
+        lastCommittedTraditional = ""
+        touchSamples.clear()
+        reset()
     }
 
     fun reloadEngineMemoryIfNeeded() {
@@ -718,28 +937,61 @@ class InputSession(
         dictionarySearchGeneration += 1
     }
 
+    private fun resolvedComposingRomanizationTail(): String {
+        val activeScheme = (engine as? NaviLexiconEngine)?.options?.scheme ?: RomanizationScheme.WUGNIU
+        val hasT9Digits = rawInput.any { it in '2'..'9' }
+        if (hasT9Digits) {
+            ensureFreshCandidates()
+            val resolved = preeditReading
+                .replace(" ", "")
+                .replace("'", "")
+            if (resolved.isNotEmpty()) {
+                return resolved
+            }
+        }
+        if (syllableLockSnapshots.isNotEmpty()) {
+            return Wugniu.formatRawInputWithTone(rawInput, activeScheme)
+                .replace("'", "")
+        }
+        return Wugniu.formatRawInputWithTone(rawInput, activeScheme)
+    }
+
     private fun commitBest() {
         ensureFreshCandidates()
-        val first = candidates.firstOrNull()
+        val first = candidates.firstOrNull { !it.isEmoji } ?: candidates.firstOrNull()
         if (first != null) {
             select(first)
             while (isComposing) {
                 val prevRawCount = rawInput.length
                 val prevSegCount = selectedSegments.size
                 ensureFreshCandidates()
-                val next = candidates.firstOrNull() ?: break
+                val next = candidates.firstOrNull { !it.isEmoji } ?: candidates.firstOrNull() ?: break
                 select(next)
                 if (isComposing && rawInput.length >= prevRawCount && selectedSegments.size == prevSegCount) {
                     break
                 }
             }
-            val activeScheme = (engine as? NaviLexiconEngine)?.options?.scheme ?: RomanizationScheme.WUGNIU
             if (isComposing) {
-                commit(preeditSelectedText + Wugniu.formatRawInputWithTone(rawInput, activeScheme))
+                commit(preeditSelectedText + resolvedComposingRomanizationTail())
             }
         } else {
-            val activeScheme = (engine as? NaviLexiconEngine)?.options?.scheme ?: RomanizationScheme.WUGNIU
-            commit(preeditSelectedText + Wugniu.formatRawInputWithTone(rawInput, activeScheme))
+            commit(preeditSelectedText + resolvedComposingRomanizationTail())
+        }
+    }
+
+    private fun applySyllableOptions(options: List<SyllableOption>) {
+        if (syllableOptions != options) {
+            syllableOptions = options
+        }
+        val nonEmpty = options.isNotEmpty()
+        if (hasSyllableOptions != nonEmpty) {
+            hasSyllableOptions = nonEmpty
+        }
+        if (options.isEmpty()) {
+            isSelectingSyllable = false
+            highlightedSyllableIndex = 0
+        } else if (highlightedSyllableIndex >= options.size) {
+            highlightedSyllableIndex = 0
         }
     }
 
@@ -771,27 +1023,35 @@ class InputSession(
             preeditReading = ""
             syncMarkedText()
             candidates = emptyList()
+            applySyllableOptions(emptyList())
             appliedGeneration = lookupGeneration
             return
         }
 
-        val hit = lookupBox.matchingPrefetch(rawInput, candidateLimit, touchSamples)
+        val queryInput = effectiveLookupInput
+        val preservesSyllableBar = activeHighlightedSyllableOption != null
+        val querySamples: Map<Int, KeyTouchSample> = if (preservesSyllableBar) emptyMap() else touchSamples
+        val context = activeComposingContext
+        val hit = lookupBox.matchingPrefetch(queryInput, candidateLimit, querySamples, context)
         if (hit != null) {
             preeditReading = hit.preedit ?: if (usesAsyncLookup) {
-                engine.fastPreeditDisplay(rawInput)
+                engine.fastPreeditDisplay(queryInput)
             } else {
-                engine.preeditDisplay(rawInput)
+                engine.preeditDisplay(queryInput)
             }
             syncMarkedText()
             candidates = hit.candidates
+            if (!preservesSyllableBar) {
+                applySyllableOptions(hit.syllableOptions)
+            }
             appliedGeneration = lookupGeneration
             return
         }
 
         preeditReading = if (usesAsyncLookup) {
-            engine.fastPreeditDisplay(rawInput)
+            engine.fastPreeditDisplay(queryInput)
         } else {
-            engine.preeditDisplay(rawInput)
+            engine.preeditDisplay(queryInput)
         }
         syncMarkedText()
 
@@ -803,14 +1063,20 @@ class InputSession(
     }
 
     private fun applyLookupNow() {
-        val snapshotSamples = touchSamples.toMap()
-        val result = lookupBox.matchingPrefetch(rawInput, candidateLimit, snapshotSamples)
-            ?: engine.lookupCandidatesTouchSamples(rawInput, candidateLimit, snapshotSamples)
+        val queryInput = effectiveLookupInput
+        val preservesSyllableBar = activeHighlightedSyllableOption != null
+        val snapshotSamples: Map<Int, KeyTouchSample> = if (preservesSyllableBar) emptyMap() else touchSamples.toMap()
+        val context = activeComposingContext
+        val result = lookupBox.matchingPrefetch(queryInput, candidateLimit, snapshotSamples, context)
+            ?: engine.lookupCandidatesTouchSamples(queryInput, candidateLimit, snapshotSamples, context)
         if (result.preedit != null && rawInput.isNotEmpty() && result.preedit != preeditReading) {
             preeditReading = result.preedit
             syncMarkedText()
         }
         candidates = result.candidates
+        if (!preservesSyllableBar) {
+            applySyllableOptions(result.syllableOptions)
+        }
         appliedGeneration = lookupGeneration
     }
 
@@ -843,6 +1109,9 @@ class InputSession(
             syncMarkedText()
         }
         candidates = result.candidates
+        if (activeHighlightedSyllableOption == null) {
+            applySyllableOptions(result.syllableOptions)
+        }
         appliedGeneration = generation
     }
 
@@ -880,23 +1149,27 @@ class InputSession(
         }
     }
 
-    private fun schedulePredictions(after: String) {
+    private fun schedulePredictions(after: String, removing: String?) {
         invalidatePendingLookup()
         val generation = lookupGeneration
         val currentEngine = engine
         if (!usesAsyncLookup) {
-            candidates = currentEngine.predictions(after, 24)
+            var preds = currentEngine.predictions(after, 24)
+            if (removing != null) preds = preds.filter { it.text != removing }
+            candidates = preds
             return
         }
         val box = lookupBox
         engineQueue.execute {
             try {
                 if (box.latestGeneration != generation) return@execute
-                val preds = currentEngine.predictions(after, 24)
+                var preds = currentEngine.predictions(after, 24)
                 if (box.latestGeneration != generation) return@execute
+                if (removing != null) preds = preds.filter { it.text != removing }
+                val result = preds
                 dispatchToUI {
                     if (generation == lookupGeneration && !isComposing) {
-                        candidates = preds
+                        candidates = result
                         onStateChanged?.invoke()
                     }
                 }
@@ -912,11 +1185,13 @@ class InputSession(
     }
 
     private fun scheduleLookup() {
+        val preservesSyllableBar = activeHighlightedSyllableOption != null
         lookupBox.setPendingQuery(
             generation = lookupGeneration,
-            input = rawInput,
+            input = effectiveLookupInput,
             limit = candidateLimit,
-            samples = touchSamples.toMap()
+            samples = if (preservesSyllableBar) emptyMap() else touchSamples.toMap(),
+            context = activeComposingContext
         )
         if (lookupInFlight) return
         lookupInFlight = true
@@ -927,8 +1202,13 @@ class InputSession(
             try {
                 while (true) {
                     val query = box.takePendingQuery() ?: break
-                    val result = box.matchingPrefetch(query.input, query.limit, query.samples)
-                        ?: currentEngine.lookupCandidatesTouchSamples(query.input, query.limit, query.samples)
+                    val result = box.matchingPrefetch(query.input, query.limit, query.samples, query.context)
+                        ?: currentEngine.lookupCandidatesTouchSamples(
+                            input = query.input,
+                            limit = query.limit,
+                            touchSamples = query.samples,
+                            composingContext = query.context
+                        )
                     box.store(result, query.generation)
                     latestResult = result to query.generation
                 }
@@ -987,13 +1267,15 @@ private class LookupResultBox {
         val generation: Int,
         val input: String,
         val limit: Int,
-        val samples: Map<Int, KeyTouchSample>
+        val samples: Map<Int, KeyTouchSample>,
+        val context: String?
     )
 
     private data class PrefetchEntry(
         val input: String,
         val limit: Int,
         val samples: Map<Int, KeyTouchSample>,
+        val context: String?,
         val result: LookupResult
     )
 
@@ -1020,10 +1302,16 @@ private class LookupResultBox {
         }
     }
 
-    fun setPendingQuery(generation: Int, input: String, limit: Int, samples: Map<Int, KeyTouchSample>) {
+    fun setPendingQuery(
+        generation: Int,
+        input: String,
+        limit: Int,
+        samples: Map<Int, KeyTouchSample>,
+        context: String?
+    ) {
         lock.withLock {
             latestScheduled = generation
-            pendingQuery = PendingQuery(generation, input, limit, samples)
+            pendingQuery = PendingQuery(generation, input, limit, samples, context)
         }
     }
 
@@ -1040,17 +1328,27 @@ private class LookupResultBox {
         }
     }
 
-    fun storePrefetch(result: LookupResult, input: String, limit: Int, samples: Map<Int, KeyTouchSample>) {
+    fun storePrefetch(
+        result: LookupResult,
+        input: String,
+        limit: Int,
+        samples: Map<Int, KeyTouchSample>,
+        context: String?
+    ) {
         lock.withLock {
-            prefetched = PrefetchEntry(input, limit, samples, result)
+            prefetched = PrefetchEntry(input, limit, samples, context, result)
         }
     }
 
-    fun matchingPrefetch(input: String, limit: Int, samples: Map<Int, KeyTouchSample>): LookupResult? =
-        lock.withLock {
-            val p = prefetched ?: return@withLock null
-            if (p.input == input && p.limit == limit && p.samples == samples) p.result else null
-        }
+    fun matchingPrefetch(
+        input: String,
+        limit: Int,
+        samples: Map<Int, KeyTouchSample>,
+        context: String?
+    ): LookupResult? = lock.withLock {
+        val p = prefetched ?: return@withLock null
+        if (p.input == input && p.limit == limit && p.samples == samples && p.context == context) p.result else null
+    }
 
     fun clearPrefetch() {
         lock.withLock { prefetched = null }

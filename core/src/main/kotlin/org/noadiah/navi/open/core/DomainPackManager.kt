@@ -11,7 +11,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * 下載型專業領域詞庫包管理器（v2：對應 schema_version = 3）。
+ * 下載型專業領域詞庫包管理器（v2：對應 schema_version = 4）。
  */
 class DomainPackManager(
     private val store: KeyValueStore = NaviSettingsStore.defaults,
@@ -51,6 +51,9 @@ class DomainPackManager(
     var onStateChanged: (() -> Unit)? = null
 
     init {
+        if (store.getString(NaviSettingsKey.domainRemoteBaseURL) == LEGACY_GITHUB_BASE_URL) {
+            store.setString(NaviSettingsKey.domainRemoteBaseURL, DEFAULT_REMOTE_BASE_URL)
+        }
         refreshStates()
     }
 
@@ -221,6 +224,7 @@ class DomainPackManager(
         const val currentPackVersion = CURRENT_PACK_VERSION
         const val DEFAULT_REMOTE_BASE_URL = "https://kasan.noadiah.com/packs"
         const val defaultRemoteBaseURL = DEFAULT_REMOTE_BASE_URL
+        private const val LEGACY_GITHUB_BASE_URL = "https://raw.githubusercontent.com/subarupan/navi-ime-packs/main/packs"
         private val json = Json { ignoreUnknownKeys = true }
 
         @Volatile

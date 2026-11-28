@@ -10,7 +10,8 @@ import kotlin.math.sqrt
 /** 字母鍵位排列。 */
 enum class LetterLayout(val rawValue: String) {
     QWERTY("qwerty"),
-    DVORAK("dvorak");
+    DVORAK("dvorak"),
+    T9("t9");
 
     val id: String get() = rawValue
 
@@ -18,7 +19,10 @@ enum class LetterLayout(val rawValue: String) {
         get() = when (this) {
             QWERTY -> "QWERTY"
             DVORAK -> "Dvorak"
+            T9 -> "九鍵"
         }
+
+    fun title(script: ScriptOutput): String = NaviI18n.text(title, script)
 
     companion object {
         fun fromRawValue(value: String?): LetterLayout =
@@ -38,12 +42,66 @@ enum class ShiftState {
     LOCKED
 }
 
+enum class FlickDirection {
+    CENTER,
+    LEFT,
+    UP,
+    RIGHT,
+    DOWN
+}
+
+/** 九鍵／日語風格三向／四向十字滑動（Flick）與長按十字氣泡配置（如九鍵標點鍵 `，。?!` 與字母鍵 `ABC`–`WXYZ`）。 */
+data class FlickCrossSpec(
+    val center: String?,
+    val left: String,
+    val up: String,
+    val right: String,
+    val down: String?,
+    val centerLabel: String,
+    val displaysUppercase: Boolean = false
+) {
+    fun symbol(forDirection: FlickDirection): String? = when (forDirection) {
+        FlickDirection.CENTER -> center
+        FlickDirection.LEFT -> left
+        FlickDirection.UP -> up
+        FlickDirection.RIGHT -> right
+        FlickDirection.DOWN -> down
+    }
+
+    fun displaySymbol(forDirection: FlickDirection): String? {
+        val sym = symbol(forDirection) ?: return null
+        return if (displaysUppercase) sym.uppercase() else sym
+    }
+
+    companion object {
+        fun t9Letters(letters: String): FlickCrossSpec? {
+            val chars = letters.lowercase().map { it.toString() }
+            if (chars.size < 3) return null
+            return FlickCrossSpec(
+                center = null,
+                left = chars[0],
+                up = chars[1],
+                right = chars[2],
+                down = if (chars.size >= 4) chars[3] else null,
+                centerLabel = letters.uppercase(),
+                displaysUppercase = true
+            )
+        }
+    }
+}
+
 /** 鍵帽立體與材質造型（不改變外層觸控幾何尺寸）。 */
 enum class KeyCapStyle {
     /** 系統原生平面鍵帽（Material You / System） */
     FLAT,
     /** 古卷雙欄線羊皮紙鍵帽＋朱砂雙線框印章確認鍵（塔納赫古卷） */
-    MANUSCRIPT_SEAL
+    MANUSCRIPT_SEAL,
+    /** 3D 厚底積木鍵帽（小綠鳥） */
+    TACTILE_3D,
+    /** 溫潤釉面微高光鍵帽（越窯青瓷、白玉蘭） */
+    GLAZED,
+    /** 復古打字機金屬包圈圓鍵（老上海打字機） */
+    TYPEWRITER_RING
 }
 
 /**
@@ -91,6 +149,14 @@ enum class KeyboardLayoutClass(val rawValue: String) {
 
 sealed class KeyAction {
     data class CharacterKey(val char: String) : KeyAction()
+    data class T9Key(val digit: String, val letters: String) : KeyAction()
+    data object T9Separator : KeyAction()
+    data object T9SeparatorOrKaomoji : KeyAction()
+    data object T9SelectSyllable : KeyAction()
+    data object T9EnglishMode : KeyAction()
+    data object ExitEnglishMode : KeyAction()
+    data object EmojiKeyboard : KeyAction()
+    data object TallReturnBottom : KeyAction()
     data object Shift : KeyAction()
     data object Kaomoji : KeyAction()
     data object Delete : KeyAction()
@@ -104,6 +170,7 @@ sealed class KeyAction {
 
 sealed class KeyWidth {
     data class Units(val value: Double) : KeyWidth()
+    data object Square : KeyWidth()
     data object Flexible : KeyWidth()
 }
 
@@ -114,7 +181,15 @@ data class KeySpec(
     /** 長按二級選單的選項（首項為按鍵本身的符號）；空表示無長按選單。 */
     val variants: List<String> = emptyList(),
     /** 平板全寬鍵盤向下輕掃（Flick Down）輸出的快捷符號／數字。 */
-    val flickDown: String? = null
+    val flickDown: String? = null,
+    /** 自訂鍵帽顯示文字（如九鍵標點鍵顯示 `"，。?!"`、符號模式鍵顯示 `"#@$"`）。 */
+    val labelOverride: String? = null,
+    /** 三向／四向十字滑動（Flick）與長按十字選單配置（用於原生九鍵標點鍵 `，。?!` 與字母鍵 `ABC`–`WXYZ`）。 */
+    val flickCross: FlickCrossSpec? = null,
+    /** 是否縱向跨越兩行（如原生九鍵右側縱向跨第 3、4 行的「確認」回車鍵）。 */
+    val spansTwoRows: Boolean = false,
+    /** 是否採用恆定對稱觸發區（不吞併鄰接留白，亦不參與字母鍵動態糾錯與滑指改鍵，如 Dvorak 首行 `p` 左側獨立逗號鍵）。 */
+    val constantHitArea: Boolean = false
 ) {
     companion object {
         fun chars(string: String): List<KeySpec> =
@@ -146,6 +221,8 @@ data class KeyboardLayout(val rows: List<List<KeySpec>>) {
             letters: LetterLayout = LetterLayout.QWERTY,
             isEnglish: Boolean = false,
             showsToneKey: Boolean = false,
+            isMandarinReverseLookup: Boolean = false,
+            isInlineDictionarySearch: Boolean = false,
             currencySymbol: String = "¥",
             layoutClass: KeyboardLayoutClass = KeyboardLayoutClass.COMPACT
         ): KeyboardLayout {
@@ -153,30 +230,34 @@ data class KeyboardLayout(val rows: List<List<KeySpec>>) {
                 return makePadFullLayout(
                     mode = mode,
                     showsNextKeyboardKey = showsNextKeyboardKey,
-                    letters = letters,
+                    letters = if (letters == LetterLayout.T9) LetterLayout.QWERTY else letters,
                     isEnglish = isEnglish,
                     showsToneKey = showsToneKey,
                     currencySymbol = currencySymbol
                 )
             }
 
+            if (mode == KeyboardMode.LETTERS && letters == LetterLayout.T9 && !isEnglish && !isInlineDictionarySearch) {
+                return makeCompactT9Layout(
+                    showsNextKeyboardKey = showsNextKeyboardKey,
+                    showsToneKey = showsToneKey
+                )
+            }
+
             val bottom = mutableListOf<KeySpec>(
                 KeySpec(
                     KeyAction.Mode(if (mode == KeyboardMode.LETTERS) KeyboardMode.NUMBERS else KeyboardMode.LETTERS),
-                    width = KeyWidth.Units(1.30),
+                    width = KeyWidth.Square,
                     id = "bottom.mode"
                 )
             )
             if (showsNextKeyboardKey) {
-                bottom.add(KeySpec(KeyAction.NextKeyboard, width = KeyWidth.Units(1.30)))
+                bottom.add(KeySpec(KeyAction.NextKeyboard, width = KeyWidth.Square))
             }
-            bottom.add(
-                if (isEnglish) {
-                    KeySpec(KeyAction.CharacterKey(","), id = "bottom.comma")
-                } else {
-                    KeySpec(KeyAction.CharacterKey("，"), id = "bottom.comma", variants = listOf("，", ","))
-                }
-            )
+            if (letters == LetterLayout.T9 && isEnglish && mode == KeyboardMode.LETTERS) {
+                bottom.add(KeySpec(KeyAction.ExitEnglishMode, width = KeyWidth.Square, id = "bottom.exitEnglish"))
+            }
+            bottom.add(KeySpec(KeyAction.EmojiKeyboard, width = KeyWidth.Square, id = "bottom.emoji"))
             bottom.add(KeySpec(KeyAction.Space, width = KeyWidth.Flexible))
             if (showsToneKey && mode == KeyboardMode.LETTERS && !isEnglish) {
                 bottom.add(KeySpec(KeyAction.CharacterKey("´"), width = KeyWidth.Units(1.0), id = "bottom.tone"))
@@ -186,12 +267,22 @@ data class KeyboardLayout(val rows: List<List<KeySpec>>) {
             return when {
                 mode == KeyboardMode.LETTERS && letters == LetterLayout.DVORAK -> {
                     // 26 鍵錯落 Dvorak 佈局（10.30 單位網格，三行字母鍵完全等寬）：
-                    // Row 1: 左留白 1.80u + p y f g c r l (7) + Delete (1.30u)
+                    // Row 1: 左留白 0.80u + 獨立逗號鍵 (1.0u) + p y f g c r l (7) + Delete (1.30u)
                     // Row 2: a o e u i d h t n s (10) + 右留白 0.30u
                     // Row 3: Shift (1.30u) + q j k x b m w v z (9)
+                    val dvorakComma = if (isEnglish) {
+                        KeySpec(KeyAction.CharacterKey(","), id = "dvorak.r1.comma", constantHitArea = true)
+                    } else {
+                        KeySpec(
+                            KeyAction.CharacterKey("，"),
+                            id = "dvorak.r1.comma",
+                            variants = listOf("，", ","),
+                            constantHitArea = true
+                        )
+                    }
                     KeyboardLayout(
                         rows = listOf(
-                            listOf(KeySpec(KeyAction.Spacer, width = KeyWidth.Units(1.80), id = "dvorak.r1.left")) +
+                            listOf(KeySpec(KeyAction.Spacer, width = KeyWidth.Units(0.80), id = "dvorak.r1.left"), dvorakComma) +
                                 KeySpec.chars("pyfgcrl") +
                                 listOf(KeySpec(KeyAction.Delete, width = KeyWidth.Units(1.30))),
                             KeySpec.chars("aoeuidhtns") +
@@ -274,6 +365,116 @@ data class KeyboardLayout(val rows: List<List<KeySpec>>) {
                     )
                 }
             }
+        }
+
+        /**
+         * 5 等寬欄 × 4 列緊湊九鍵（九宮格）佈局（對齊 iOS 原生九鍵幾何）：
+         * - 全部 5 欄嚴格等寬（`10.00` 單位網格下每欄 `2.00u`）；
+         * - 第 4 列中央「選定」空白鍵精確橫跨第 3、4 兩欄加中間縫隙（`4.00u`），右側「確認」鍵縱向跨越第 3、4 兩列高。
+         */
+        private fun makeCompactT9Layout(
+            showsNextKeyboardKey: Boolean,
+            showsToneKey: Boolean
+        ): KeyboardLayout {
+            val col = 2.00
+            val doubleCol = 4.00
+
+            val row0 = listOf(
+                KeySpec(KeyAction.Mode(KeyboardMode.NUMBERS), width = KeyWidth.Units(col), id = "t9.mode.num", labelOverride = "123"),
+                KeySpec(
+                    KeyAction.CharacterKey("，"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.1.punct",
+                    labelOverride = "，。?!",
+                    flickCross = FlickCrossSpec(
+                        center = "，",
+                        left = "，",
+                        up = "。",
+                        right = "？",
+                        down = "！",
+                        centerLabel = "，。?!"
+                    )
+                ),
+                KeySpec(
+                    KeyAction.T9Key(digit = "2", letters = "ABC"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.2",
+                    flickCross = FlickCrossSpec.t9Letters("ABC")
+                ),
+                KeySpec(
+                    KeyAction.T9Key(digit = "3", letters = "DEF"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.3",
+                    flickCross = FlickCrossSpec.t9Letters("DEF")
+                ),
+                KeySpec(KeyAction.Delete, width = KeyWidth.Units(col), id = "t9.delete")
+            )
+
+            val row1 = listOf(
+                KeySpec(KeyAction.Mode(KeyboardMode.SYMBOLS), width = KeyWidth.Units(col), id = "t9.mode.sym", labelOverride = "#@$"),
+                KeySpec(
+                    KeyAction.T9Key(digit = "4", letters = "GHI"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.4",
+                    flickCross = FlickCrossSpec.t9Letters("GHI")
+                ),
+                KeySpec(
+                    KeyAction.T9Key(digit = "5", letters = "JKL"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.5",
+                    flickCross = FlickCrossSpec.t9Letters("JKL")
+                ),
+                KeySpec(
+                    KeyAction.T9Key(digit = "6", letters = "MNO"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.6",
+                    flickCross = FlickCrossSpec.t9Letters("MNO")
+                ),
+                KeySpec(KeyAction.T9SeparatorOrKaomoji, width = KeyWidth.Units(col), id = "t9.separator")
+            )
+
+            val row2 = listOf(
+                KeySpec(KeyAction.T9EnglishMode, width = KeyWidth.Units(col), id = "t9.abc"),
+                KeySpec(
+                    KeyAction.T9Key(digit = "7", letters = "PQRS"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.7",
+                    flickCross = FlickCrossSpec.t9Letters("PQRS")
+                ),
+                KeySpec(
+                    KeyAction.T9Key(digit = "8", letters = "TUV"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.8",
+                    flickCross = FlickCrossSpec.t9Letters("TUV")
+                ),
+                KeySpec(
+                    KeyAction.T9Key(digit = "9", letters = "WXYZ"),
+                    width = KeyWidth.Units(col),
+                    id = "t9.9",
+                    flickCross = FlickCrossSpec.t9Letters("WXYZ")
+                ),
+                KeySpec(KeyAction.ReturnKey, width = KeyWidth.Units(col), id = "t9.return", spansTwoRows = true)
+            )
+
+            val bottomLeading = if (showsNextKeyboardKey) {
+                KeySpec(KeyAction.NextKeyboard, width = KeyWidth.Units(col), id = "t9.globe")
+            } else {
+                KeySpec(KeyAction.EmojiKeyboard, width = KeyWidth.Units(col), id = "t9.emoji")
+            }
+
+            val row3 = mutableListOf(
+                bottomLeading,
+                KeySpec(KeyAction.T9SelectSyllable, width = KeyWidth.Units(col), id = "t9.selectSyllable")
+            )
+            if (showsToneKey) {
+                row3.add(KeySpec(KeyAction.Space, width = KeyWidth.Units(2.60), id = "t9.space"))
+                row3.add(KeySpec(KeyAction.CharacterKey("´"), width = KeyWidth.Units(1.40), id = "t9.tone"))
+            } else {
+                row3.add(KeySpec(KeyAction.Space, width = KeyWidth.Units(doubleCol), id = "t9.space"))
+            }
+            row3.add(KeySpec(KeyAction.TallReturnBottom, width = KeyWidth.Units(col), id = "t9.return.bottom"))
+
+            return KeyboardLayout(rows = listOf(row0, row1, row2, row3))
         }
 
         /** 平板 11 鍵全寬佈局（11.50 單位網格，含首行 Delete、第二行 Return、雙 Shift、獨立逗句號、收起鍵盤鍵與 Flick-Down 快捷符號）。 */
@@ -448,6 +649,7 @@ data class NaviKeyboardDimensions(
     val horizontalPadding: Double = 3.5,
     val keyCornerRadius: Double = 8.5,
     val topBarHeight: Double = 46.0,
+    val t9SyllableBarHeight: Double = 26.0,
     val bottomPadding: Double = 6.0,
     val dictionaryPopupHeight: Double = 148.0,
     val dictionaryReverseButtonHeight: Double = 34.0,
@@ -461,9 +663,27 @@ data class NaviKeyboardDimensions(
 
     fun height(
         showingDictionaryPopup: Boolean = false,
-        isReverseLookup: Boolean = false
+        isReverseLookup: Boolean = false,
+        showingT9Syllables: Boolean = false
     ): Double = totalHeight +
+        (if (showingT9Syllables) t9SyllableBarHeight + 2.0 else 0.0) +
         (if (showingDictionaryPopup) dictionaryHeight(isReverseLookup) + dictionaryPopupBottomPadding + 2.0 else 0.0)
+
+    /**
+     * 套用原生九鍵（5 等寬欄 × 4 列）緊湊幾何參數：
+     * - 左右外邊距 `7.0dp`、欄間距 `6.0dp`、行間距 `6.5dp`、單行鍵高 `46.5dp`、圓角 `>= 10.0dp`；
+     * - 鍵位區總高 `46.5 * 4 + 6.5 * 3 = 205.5dp` 與 26 鍵（`45 * 4 + 8.5 * 3 = 205.5dp`）完全相等，切換 `123`／`#@$`／`ABC` 時鍵盤高度零跳動。
+     */
+    fun applyingT9CompactMetrics(): NaviKeyboardDimensions {
+        if (layoutClass != KeyboardLayoutClass.COMPACT) return this
+        return copy(
+            keyHeight = 46.5,
+            rowSpacing = 6.5,
+            keySpacing = 6.0,
+            horizontalPadding = 7.0,
+            keyCornerRadius = max(keyCornerRadius, 10.0)
+        )
+    }
 
     companion object {
         val standard = NaviKeyboardDimensions()
@@ -503,6 +723,7 @@ data class NaviKeyboardDimensions(
                     horizontalPadding = 6.0,
                     keyCornerRadius = max(baseRadius + 1.0, 9.5),
                     topBarHeight = 50.0,
+                    t9SyllableBarHeight = 28.0,
                     bottomPadding = 7.0,
                     dictionaryPopupHeight = 168.0,
                     dictionaryReverseButtonHeight = 38.0
@@ -517,6 +738,7 @@ data class NaviKeyboardDimensions(
                     horizontalPadding = 8.0,
                     keyCornerRadius = max(baseRadius + 2.0, 10.5),
                     topBarHeight = 54.0,
+                    t9SyllableBarHeight = 30.0,
                     bottomPadding = 8.0,
                     dictionaryPopupHeight = 188.0,
                     dictionaryReverseButtonHeight = 42.0
@@ -546,6 +768,7 @@ class KeyMetrics(
     dimensions: NaviKeyboardDimensions = NaviKeyboardDimensions.standard
 ) {
     val spacing: Double = dimensions.keySpacing
+    val keyHeight: Double = dimensions.keyHeight
     val available: Double = max(0.0, totalWidth - dimensions.horizontalPadding * 2.0)
     val isPadFull: Boolean = dimensions.layoutClass.isPadFull
     val gridUnits: Double = dimensions.layoutClass.gridUnits
@@ -565,32 +788,34 @@ class KeyMetrics(
                 val letterWidth = max(0.0, (available - functionWidth - spacing * 9.0) / 9.0)
                 return listOf(functionWidth) + List(9) { letterWidth }
             }
-            if (forRow.size == 9 && forRow.first().id == "dvorak.r1.left" && forRow.last().action == KeyAction.Delete) {
+            if (forRow.size == 10 && forRow.first().id == "dvorak.r1.left" && forRow.last().action == KeyAction.Delete) {
                 val letterWidth = max(0.0, (available + spacing) / 10.30 - spacing)
-                val leading = max(0.0, available - 7.0 * letterWidth - functionWidth - spacing * 8.0)
-                return listOf(leading) + List(7) { letterWidth } + listOf(functionWidth)
+                val leading = max(0.0, available - 8.0 * letterWidth - functionWidth - spacing * 9.0)
+                return listOf(leading) + List(8) { letterWidth } + listOf(functionWidth)
             }
         }
 
+        val hasSquare = forRow.any { it.width == KeyWidth.Square }
         val totalUnits = forRow.fold(0.0) { sum, key ->
             when (val w = key.width) {
                 is KeyWidth.Units -> sum + w.value
-                KeyWidth.Flexible -> sum
+                KeyWidth.Square, KeyWidth.Flexible -> sum
             }
         }
         val flexCount = forRow.count { it.width == KeyWidth.Flexible }
-        if (flexCount == 0 && totalUnits > gridUnits + 0.001) {
+        if (!hasSquare && flexCount == 0 && totalUnits > gridUnits + 0.001) {
             val rowPitch = (available + spacing) / totalUnits
             return forRow.map { key ->
                 when (val w = key.width) {
                     is KeyWidth.Units -> max(0.0, w.value * rowPitch - spacing)
-                    KeyWidth.Flexible -> 0.0
+                    KeyWidth.Square, KeyWidth.Flexible -> 0.0
                 }
             }
         }
         val fixed = forRow.fold(0.0) { sum, key ->
             when (val w = key.width) {
                 is KeyWidth.Units -> sum + width(w.value)
+                KeyWidth.Square -> sum + keyHeight
                 KeyWidth.Flexible -> sum
             }
         }
@@ -601,6 +826,7 @@ class KeyMetrics(
         return forRow.map { key ->
             when (val w = key.width) {
                 is KeyWidth.Units -> width(w.value) * scale
+                KeyWidth.Square -> keyHeight * scale
                 KeyWidth.Flexible -> flexWidth
             }
         }
@@ -661,6 +887,13 @@ class KeyMetrics(
             if (i > 0 && forRow[i - 1].action != KeyAction.Spacer) {
                 val prevVisualMax = visualX[i - 1] + widths[i - 1]
                 columns[i].hitMinX = (prevVisualMax + visualX[i]) * 0.5
+            } else if (forRow[i].constantHitArea) {
+                val fixedMinX = max(0.0, visualX[i] - spacing * 0.5)
+                columns[i].hitMinX = fixedMinX
+                if (i > 0 && forRow[i - 1].action == KeyAction.Spacer) {
+                    columns[i - 1].hitMinX = 0.0
+                    columns[i - 1].hitMaxX = fixedMinX
+                }
             } else {
                 columns[i].hitMinX = 0.0
                 if (i > 0) {
@@ -672,6 +905,13 @@ class KeyMetrics(
             if (i + 1 < n && forRow[i + 1].action != KeyAction.Spacer) {
                 val currVisualMax = visualX[i] + widths[i]
                 columns[i].hitMaxX = (currVisualMax + visualX[i + 1]) * 0.5
+            } else if (forRow[i].constantHitArea) {
+                val fixedMaxX = min(totalWidth, visualX[i] + widths[i] + spacing * 0.5)
+                columns[i].hitMaxX = fixedMaxX
+                if (i + 1 < n && forRow[i + 1].action == KeyAction.Spacer) {
+                    columns[i + 1].hitMinX = fixedMaxX
+                    columns[i + 1].hitMaxX = totalWidth
+                }
             } else {
                 columns[i].hitMaxX = totalWidth
                 if (i + 1 < n) {
@@ -746,9 +986,11 @@ class KeyAmbiguityResolver(
                 val row = rows[r]
                 val centerY = r.toDouble() * (keyHeight + rowSpacing) + keyHeight / 2.0
                 val letterCols = row.indices.filter { idx ->
-                    idx < columns[r].size && (row[idx].action as? KeyAction.CharacterKey)?.let {
-                        it.char.length == 1 && it.char[0].isLetter()
-                    } == true
+                    idx < columns[r].size &&
+                        !row[idx].constantHitArea &&
+                        (row[idx].action as? KeyAction.CharacterKey)?.let {
+                            it.char.length == 1 && it.char[0].isLetter()
+                        } == true
                 }
                 val firstCol = letterCols.firstOrNull()
                 val lastCol = letterCols.lastOrNull()
@@ -879,6 +1121,123 @@ class KeyAmbiguityResolver(
 }
 
 typealias ResolvedKeyTouch = KeyAmbiguityResolver.ResolvedKeyTouch
+
+/**
+ * 鍵位網格預算幾何（對齊 iOS `KeyGridGeometry`）：
+ * 支援 26 鍵、平板 11 鍵全寬與緊湊 5 等寬欄九鍵，並將第 4 行右側 `TallReturnBottom` 精準路由至第 3 行雙倍高 `ReturnKey`。
+ */
+class KeyGridGeometry(
+    val totalWidth: Double,
+    controller: KeyboardController,
+    val dimensions: NaviKeyboardDimensions = NaviKeyboardDimensions.standard
+) {
+    data class HitTarget(
+        val row: Int,
+        val col: Int,
+        val spec: KeySpec,
+        val column: KeyHitColumn
+    )
+
+    val rows: List<List<KeySpec>> = controller.layout.rows
+    val columns: List<List<KeyHitColumn>>
+    val rowMaxYs: List<Double>
+    val keysAreaHeight: Double = dimensions.keysAreaHeight
+    val resolver: KeyAmbiguityResolver?
+
+    init {
+        val metrics = KeyMetrics(totalWidth = totalWidth, dimensions = dimensions)
+        columns = rows.map { row ->
+            val widths = metrics.widths(row)
+            metrics.hitColumns(
+                forRow = row,
+                widths = widths,
+                totalWidth = totalWidth,
+                padding = dimensions.horizontalPadding
+            )
+        }
+        rowMaxYs = rows.indices.map { r ->
+            if (r == rows.size - 1) {
+                Double.POSITIVE_INFINITY
+            } else {
+                r.toDouble() * (dimensions.keyHeight + dimensions.rowSpacing) + dimensions.keyHeight + dimensions.rowSpacing * 0.5
+            }
+        }
+        resolver = if (controller.mode == KeyboardMode.LETTERS && !controller.usesT9Grid && controller.letterLayout != LetterLayout.T9) {
+            KeyAmbiguityResolver.create(
+                rows = rows,
+                columns = columns,
+                keyHeight = dimensions.keyHeight,
+                rowSpacing = dimensions.rowSpacing,
+                keySpacing = dimensions.keySpacing
+            )
+        } else {
+            null
+        }
+    }
+
+    fun hitTarget(at: KeyPoint): HitTarget? {
+        if (rows.isEmpty() || at.y < -14.0 || at.y > keysAreaHeight + 16.0) return null
+        val rowIndex = rowMaxYs.indexOfFirst { at.y <= it }.let { if (it >= 0) it else max(0, rows.size - 1) }
+        val row = rows[rowIndex]
+        val rowCols = columns[rowIndex]
+        val clampedX = min(max(0.0, at.x), max(0.0, totalWidth))
+        for (c in row.indices) {
+            if (row[c].action == KeyAction.Spacer) continue
+            val col = rowCols[c]
+            if (clampedX >= col.hitMinX && clampedX <= col.hitMaxX) {
+                if (row[c].action == KeyAction.TallReturnBottom && rowIndex > 0) {
+                    val retCol = rows[rowIndex - 1].indexOfFirst { it.spansTwoRows }
+                    if (retCol >= 0) {
+                        return HitTarget(
+                            row = rowIndex - 1,
+                            col = retCol,
+                            spec = rows[rowIndex - 1][retCol],
+                            column = columns[rowIndex - 1][retCol]
+                        )
+                    }
+                }
+                return HitTarget(row = rowIndex, col = c, spec = row[c], column = col)
+            }
+        }
+        return null
+    }
+
+    fun visualTarget(at: KeyPoint): HitTarget? {
+        if (rows.isEmpty()) return null
+        val rowStride = dimensions.keyHeight + dimensions.rowSpacing
+        val approxRow = (at.y / max(rowStride, 1.0)).toInt()
+        if (approxRow !in rows.indices) return null
+        val rowTop = approxRow.toDouble() * rowStride
+        if (at.y < rowTop) return null
+        val isInRowGap = at.y > rowTop + dimensions.keyHeight
+        val row = rows[approxRow]
+        val rowCols = columns[approxRow]
+        for (c in row.indices) {
+            if (row[c].action == KeyAction.Spacer) continue
+            val col = rowCols[c]
+            val insetX = min(2.5, col.visualWidth * 0.10)
+            if (at.x >= col.visualMinX + insetX && at.x <= col.visualMinX + col.visualWidth - insetX) {
+                if (row[c].spansTwoRows) {
+                    return HitTarget(row = approxRow, col = c, spec = row[c], column = col)
+                }
+                if (isInRowGap) return null
+                if (row[c].action == KeyAction.TallReturnBottom && approxRow > 0) {
+                    val retCol = rows[approxRow - 1].indexOfFirst { it.spansTwoRows }
+                    if (retCol >= 0) {
+                        return HitTarget(
+                            row = approxRow - 1,
+                            col = retCol,
+                            spec = rows[approxRow - 1][retCol],
+                            column = columns[approxRow - 1][retCol]
+                        )
+                    }
+                }
+                return HitTarget(row = approxRow, col = c, spec = row[c], column = col)
+            }
+        }
+        return null
+    }
+}
 
 /** 長按二級選單的水平排列幾何。 */
 data class SecondaryMenuLayout(
@@ -1023,7 +1382,23 @@ enum class HapticIntensity(val level: Int) {
 
 enum class ToolbarPanel {
     CLIPBOARD,
-    DICTIONARY
+    DICTIONARY,
+    EMOJI
+}
+
+/** 九鍵標點鍵（`，。?!`）四向十字滑動／長按十字引導浮層狀態。 */
+data class T9FlickPopupState(
+    val spec: FlickCrossSpec,
+    val row: Int,
+    val col: Int,
+    val visualMinX: Double,
+    val visualWidth: Double,
+    val mode: Mode
+) {
+    sealed class Mode {
+        data object Cross : Mode()
+        data class Directional(val direction: FlickDirection) : Mode()
+    }
 }
 
 /** 詞典「普通話反查」模式下，依用戶實際選字粒度生成的單個注音積木塊（上標上海話讀音、下排漢字）。 */
@@ -1067,6 +1442,17 @@ class KeyboardController(
 
     private data class PendingVariantTap(
         val action: KeyAction,
+        val timeMs: Long
+    )
+
+    private data class PendingFlickCrossTap(
+        val spec: FlickCrossSpec,
+        val primaryAction: KeyAction,
+        var direction: FlickDirection,
+        val visualMinX: Double,
+        val visualWidth: Double,
+        val row: Int,
+        val col: Int,
         val timeMs: Long
     )
 
@@ -1286,10 +1672,29 @@ class KeyboardController(
         set(value) {
             if (field != value) {
                 field = value
+                t9FlickPopup = null
+                pendingFlickCrossTap = null
                 syncEngineTypoPreferences()
                 notifyStateChanged()
             }
         }
+
+    /** 當前是否渲染緊湊九鍵（九宮格）鍵位網格（普通話反查下同樣保持九鍵；平板全寬、英文模式與常規詞典搜尋欄啟用時自動使用 26 鍵）。 */
+    val usesT9Grid: Boolean
+        get() = mode == KeyboardMode.LETTERS &&
+            letterLayout == LetterLayout.T9 &&
+            !layoutClass.isPadFull &&
+            !englishMode &&
+            !isInlineDictionarySearchActive &&
+            activePanel != ToolbarPanel.CLIPBOARD &&
+            activePanel != ToolbarPanel.EMOJI
+
+    /** 九鍵組字時是否於候選列正上方顯示橫向「選讀音列」（含普通話九鍵反查）。 */
+    val showsT9SyllableBar: Boolean
+        get() = usesT9Grid &&
+            session.isComposing &&
+            !showsKaomoji &&
+            (activePanel == null || isMandarinReverseLookup)
 
     var enhancedTypoCorrection: Boolean = true
         set(value) {
@@ -1299,6 +1704,10 @@ class KeyboardController(
                 notifyStateChanged()
             }
         }
+
+    /** 當前佈局下實際生效的增強糾錯狀態（九鍵模式下固定為 `false`，保留用戶為 26 鍵存儲的設定值）。 */
+    val effectiveEnhancedTypoCorrection: Boolean
+        get() = enhancedTypoCorrection && letterLayout != LetterLayout.T9
 
     var toneKeyEnabled: Boolean = false
         set(value) {
@@ -1340,6 +1749,21 @@ class KeyboardController(
     var isForcingNewlineReturn: Boolean = false
         private set
 
+    /** 計算當前鍵盤狀態對應的精確容器高度（九鍵選讀音欄於組字時獨立顯示於候選欄上方）。 */
+    fun preferredHeight(
+        baseDimensions: NaviKeyboardDimensions = NaviKeyboardDimensions.forSkinAndLayout(skin, layoutClass)
+    ): Double {
+        val activeDims = if (usesT9Grid) baseDimensions.applyingT9CompactMetrics() else baseDimensions
+        return activeDims.height(
+            showingDictionaryPopup = activePanel == ToolbarPanel.DICTIONARY,
+            isReverseLookup = isMandarinReverseLookup,
+            showingT9Syllables = showsT9SyllableBar
+        )
+    }
+
+    var t9FlickPopup: T9FlickPopupState? = null
+        private set
+
     var isTrackpadMode: Boolean = false
         private set
 
@@ -1370,6 +1794,7 @@ class KeyboardController(
     private var pendingSpaceTapTimeMs: Long? = null
     private var pendingReturnTapTimeMs: Long? = null
     private var pendingVariantTap: PendingVariantTap? = null
+    private var pendingFlickCrossTap: PendingFlickCrossTap? = null
     private var deferredReturnToken: Int? = null
 
     init {
@@ -1408,7 +1833,7 @@ class KeyboardController(
 
     private fun syncEngineTypoPreferences() {
         val layout = letterLayout
-        val enhanced = enhancedTypoCorrection
+        val enhanced = effectiveEnhancedTypoCorrection
         val toneKey = toneKeyEnabled
         val strictTone = strictToneInput
         val reverseLookup = isMandarinReverseLookup
@@ -1432,7 +1857,10 @@ class KeyboardController(
         for ((idx, seg) in segments.withIndex()) {
             if (seg.text.isEmpty()) continue
             val blockID = reusableIDs.getOrNull(idx) ?: UUID.randomUUID().toString()
-            val reading = session.engine.wuReadingAnnotation(seg.traditionalText)
+            val reading = when {
+                seg.isEmoji -> ""
+                else -> session.engine.wuReadingAnnotation(seg.traditionalText)
+            }
             updated.add(
                 ReverseLookupBlock(
                     id = blockID,
@@ -1518,6 +1946,8 @@ class KeyboardController(
         pendingSpaceTapTimeMs = null
         pendingReturnTapTimeMs = null
         pendingVariantTap = null
+        pendingFlickCrossTap = null
+        t9FlickPopup = null
         deferredReturnToken = null
         isForcingNewlineReturn = false
         isTrackpadMode = false
@@ -1544,6 +1974,8 @@ class KeyboardController(
             letters = letterLayout,
             isEnglish = englishMode,
             showsToneKey = showsToneKey,
+            isMandarinReverseLookup = isMandarinReverseLookup,
+            isInlineDictionarySearch = isInlineDictionarySearchActive,
             currencySymbol = currencySymbol,
             layoutClass = layoutClass
         )
@@ -1567,7 +1999,11 @@ class KeyboardController(
             (returnKeyKind != ReturnKeyKind.DEFAULT || session.isComposing || isInlineDictionarySearchActive)
 
     val isReturnKeyProminent: Boolean
-        get() = if (isInlineDictionarySearchActive) false else (returnKeyKind.isProminent || session.isComposing)
+        get() = when {
+            isInlineDictionarySearchActive -> false
+            usesT9Grid -> returnKeyKind.isProminent
+            else -> returnKeyKind.isProminent || session.isComposing
+        }
 
     val spaceTitle: String
         get() = when {
@@ -1641,6 +2077,7 @@ class KeyboardController(
         flushPendingSpaceIfNeeded()
         flushPendingReturnIfNeeded()
         flushPendingVariantIfNeeded()
+        flushPendingFlickCrossIfNeeded()
         commitPendingPresses()
         feedback.keyDown(action)
         pendingVariantTap = PendingVariantTap(action, timeMs)
@@ -1669,7 +2106,140 @@ class KeyboardController(
         }
     }
 
+    /**
+     * 按下九鍵三向／四向十字滑動鍵（標點鍵 `，。?!` 或字母鍵 `ABC`–`WXYZ`）：
+     * - 短按抬起執行 `primaryAction`（如輸入九鍵數字或輸出 `，`）；
+     * - 朝有效方向滑動輸出對應符號或小寫英文字母並顯示方向氣泡，長按靜止顯示十字引導浮層。
+     */
+    fun beginFlickCrossKeyPress(
+        spec: FlickCrossSpec,
+        primaryAction: KeyAction = KeyAction.CharacterKey(spec.center ?: ""),
+        row: Int,
+        col: Int,
+        visualMinX: Double,
+        visualWidth: Double,
+        timeMs: Long = System.currentTimeMillis()
+    ) {
+        flushPendingSpaceIfNeeded()
+        flushPendingReturnIfNeeded()
+        flushPendingVariantIfNeeded()
+        flushPendingFlickCrossIfNeeded()
+        commitPendingPresses()
+        showsSecondaryMenu = false
+        feedback.keyDown(primaryAction)
+        if (primaryAction is KeyAction.T9Key) {
+            prefetchIfComposingT9Digit(primaryAction.digit)
+        }
+        pendingFlickCrossTap = PendingFlickCrossTap(
+            spec = spec,
+            primaryAction = primaryAction,
+            direction = FlickDirection.CENTER,
+            visualMinX = visualMinX,
+            visualWidth = visualWidth,
+            row = row,
+            col = col,
+            timeMs = timeMs
+        )
+        t9FlickPopup = null
+        notifyStateChanged()
+    }
+
+    fun showFlickCrossGuide() {
+        val tap = pendingFlickCrossTap ?: return
+        if (t9FlickPopup == null) {
+            t9FlickPopup = T9FlickPopupState(
+                spec = tap.spec,
+                row = tap.row,
+                col = tap.col,
+                visualMinX = tap.visualMinX,
+                visualWidth = tap.visualWidth,
+                mode = T9FlickPopupState.Mode.Cross
+            )
+            feedback.secondaryMenuOpened()
+            notifyStateChanged()
+        }
+    }
+
+    fun updateFlickCrossDirection(direction: FlickDirection, isLongPressed: Boolean) {
+        val tap = pendingFlickCrossTap ?: return
+        val resolvedDir = if (direction != FlickDirection.CENTER && tap.spec.symbol(direction) == null) {
+            FlickDirection.CENTER
+        } else {
+            direction
+        }
+        val changed = tap.direction != resolvedDir
+        tap.direction = resolvedDir
+        when {
+            resolvedDir != FlickDirection.CENTER -> {
+                t9FlickPopup = T9FlickPopupState(
+                    spec = tap.spec,
+                    row = tap.row,
+                    col = tap.col,
+                    visualMinX = tap.visualMinX,
+                    visualWidth = tap.visualWidth,
+                    mode = T9FlickPopupState.Mode.Directional(resolvedDir)
+                )
+                if (changed) feedback.secondaryMenuSelectionChanged()
+            }
+            isLongPressed -> {
+                t9FlickPopup = T9FlickPopupState(
+                    spec = tap.spec,
+                    row = tap.row,
+                    col = tap.col,
+                    visualMinX = tap.visualMinX,
+                    visualWidth = tap.visualWidth,
+                    mode = T9FlickPopupState.Mode.Cross
+                )
+                if (changed) feedback.secondaryMenuSelectionChanged()
+            }
+            else -> {
+                t9FlickPopup = null
+            }
+        }
+        notifyStateChanged()
+    }
+
+    fun endFlickCrossKeyPress() {
+        t9FlickPopup = null
+        commitPendingPresses()
+        val tap = pendingFlickCrossTap
+        if (tap != null) {
+            pendingFlickCrossTap = null
+            executeFlickCrossTap(tap.spec, tap.primaryAction, tap.direction)
+        } else {
+            notifyStateChanged()
+        }
+    }
+
+    fun cancelFlickCrossKeyPress() {
+        t9FlickPopup = null
+        pendingFlickCrossTap = null
+        notifyStateChanged()
+    }
+
+    private fun flushPendingFlickCrossIfNeeded() {
+        t9FlickPopup = null
+        val tap = pendingFlickCrossTap
+        if (tap != null) {
+            pendingFlickCrossTap = null
+            commitPendingPresses()
+            executeFlickCrossTap(tap.spec, tap.primaryAction, tap.direction)
+        }
+    }
+
+    private fun executeFlickCrossTap(spec: FlickCrossSpec, primaryAction: KeyAction, direction: FlickDirection) {
+        val symbol = spec.symbol(direction)
+        if (symbol != null) {
+            handleFlickLiteral(symbol)
+        } else {
+            handle(primaryAction)
+        }
+    }
+
     // MARK: - Key Press & Overlap Fast-Typing Pipeline
+
+    private fun isDeferredInputAction(action: KeyAction): Boolean =
+        action is KeyAction.CharacterKey || action is KeyAction.T9Key
 
     fun keyDown(action: KeyAction) {
         feedback.keyDown(action)
@@ -1689,9 +2259,10 @@ class KeyboardController(
         touchSample: KeyTouchSample?,
         timeMs: Long = System.currentTimeMillis()
     ): Int {
+        val isInputKey = isDeferredInputAction(action)
         val spaceTime = pendingSpaceTapTimeMs
         if (spaceTime != null) {
-            if (action is KeyAction.CharacterKey && timeMs < spaceTime) {
+            if (isInputKey && timeMs < spaceTime) {
                 pendingSpaceTapTimeMs = null
                 pressCounter += 1
                 feedback.keyDown(action)
@@ -1709,7 +2280,7 @@ class KeyboardController(
 
         val returnTime = pendingReturnTapTimeMs
         if (returnTime != null) {
-            if (action is KeyAction.CharacterKey && timeMs < returnTime) {
+            if (isInputKey && timeMs < returnTime) {
                 pendingReturnTapTimeMs = null
                 pressCounter += 1
                 feedback.keyDown(action)
@@ -1723,7 +2294,7 @@ class KeyboardController(
 
         val variantTap = pendingVariantTap
         if (variantTap != null) {
-            if (action is KeyAction.CharacterKey && timeMs < variantTap.timeMs) {
+            if (isInputKey && timeMs < variantTap.timeMs) {
                 pressCounter += 1
                 feedback.keyDown(action)
                 commitPendingPresses()
@@ -1731,6 +2302,18 @@ class KeyboardController(
                 return pressCounter
             }
             flushPendingVariantIfNeeded()
+        }
+
+        val flickCross = pendingFlickCrossTap
+        if (flickCross != null) {
+            if (isInputKey && timeMs < flickCross.timeMs) {
+                pressCounter += 1
+                feedback.keyDown(action)
+                commitPendingPresses()
+                handle(action, touchSample)
+                return pressCounter
+            }
+            flushPendingFlickCrossIfNeeded()
         }
 
         if (action == KeyAction.ReturnKey && usesLongPressReturnForNewline) {
@@ -1745,10 +2328,14 @@ class KeyboardController(
 
         pressCounter += 1
         feedback.keyDown(action)
-        if (action is KeyAction.CharacterKey) {
+        if (isInputKey) {
             if (pendingPresses.isEmpty()) {
                 pendingPresses.add(PendingPress(pressCounter, action, touchSample, timeMs))
-                prefetchIfComposingLetter(action.char, touchSample)
+                when (action) {
+                    is KeyAction.CharacterKey -> prefetchIfComposingLetter(action.char, touchSample)
+                    is KeyAction.T9Key -> prefetchIfComposingT9Digit(action.digit)
+                    else -> {}
+                }
             } else {
                 val due = (pendingPresses + PendingPress(pressCounter, action, touchSample, timeMs))
                     .sortedWith { a, b ->
@@ -1776,16 +2363,42 @@ class KeyboardController(
         }
     }
 
+    private fun prefetchIfComposingT9Digit(digit: String) {
+        if (usesT9Grid && digit.length == 1 && digit[0] in '2'..'9') {
+            session.prefetchLookup(digit, null)
+        }
+    }
+
     private fun commitCharacterPresses(due: List<PendingPress>) {
         if (due.isEmpty()) return
         if (due.size > 1 &&
             !isInlineDictionarySearchActive &&
             activePanel != ToolbarPanel.CLIPBOARD &&
+            activePanel != ToolbarPanel.EMOJI &&
             !showsKaomoji &&
             !englishMode &&
             mode == KeyboardMode.LETTERS &&
             shift == ShiftState.OFF
         ) {
+            val t9Batch = ArrayList<String>(due.size)
+            var allT9 = true
+            for (press in due) {
+                val act = press.action
+                if (act is KeyAction.T9Key && act.digit.length == 1 && act.digit[0] in '2'..'9') {
+                    t9Batch.add(act.digit)
+                } else {
+                    allT9 = false
+                    break
+                }
+            }
+            if (allT9) {
+                showsSecondaryMenu = false
+                session.typeT9DigitBatch(t9Batch)
+                if (!session.isComposing) isCandidatePanelExpanded = false
+                notifyStateChanged()
+                return
+            }
+
             val batch = ArrayList<Pair<String, KeyTouchSample?>>(due.size)
             var allSimple = true
             for (press in due) {
@@ -1841,8 +2454,10 @@ class KeyboardController(
         pendingPresses[index].action = toAction
         pendingPresses[index].touchSample = touchSample
         feedback.secondaryMenuSelectionChanged()
-        if (toAction is KeyAction.CharacterKey) {
-            prefetchIfComposingLetter(toAction.char, touchSample)
+        when (toAction) {
+            is KeyAction.CharacterKey -> prefetchIfComposingLetter(toAction.char, touchSample)
+            is KeyAction.T9Key -> prefetchIfComposingT9Digit(toAction.digit)
+            else -> {}
         }
         return true
     }
@@ -1875,7 +2490,7 @@ class KeyboardController(
             refreshDictionaryResults()
             return
         }
-        if (activePanel == ToolbarPanel.CLIPBOARD) activePanel = null
+        if (activePanel == ToolbarPanel.CLIPBOARD || activePanel == ToolbarPanel.EMOJI) activePanel = null
         if (showsKaomoji) showsKaomoji = false
         session.insertLiteral(flick)
         if (!session.isComposing) isCandidatePanelExpanded = false
@@ -1894,6 +2509,7 @@ class KeyboardController(
     fun beginReturnPress(timeMs: Long = System.currentTimeMillis()) {
         flushPendingSpaceIfNeeded()
         flushPendingVariantIfNeeded()
+        flushPendingFlickCrossIfNeeded()
         commitPendingPresses()
         feedback.keyDown(KeyAction.ReturnKey)
         isForcingNewlineReturn = false
@@ -1944,16 +2560,19 @@ class KeyboardController(
         }
     }
 
-    fun beginSpacePress(timeMs: Long = System.currentTimeMillis()) {
+    fun beginSpacePress(timeMs: Long = System.currentTimeMillis()): Boolean {
         flushPendingReturnIfNeeded()
         flushPendingVariantIfNeeded()
+        flushPendingFlickCrossIfNeeded()
         commitPendingPresses()
         feedback.keyDown(KeyAction.Space)
-        if (isInlineDictionarySearchActive || session.isComposing) {
+        return if (isInlineDictionarySearchActive || session.isComposing) {
             pendingSpaceTapTimeMs = null
             handle(KeyAction.Space)
+            true
         } else {
             pendingSpaceTapTimeMs = timeMs
+            false
         }
     }
 
@@ -2044,7 +2663,9 @@ class KeyboardController(
             handleDictionaryAction(action)
             return
         }
-        if (activePanel == ToolbarPanel.CLIPBOARD) {
+        if (activePanel == ToolbarPanel.CLIPBOARD ||
+            (activePanel == ToolbarPanel.EMOJI && action != KeyAction.Delete && action != KeyAction.EmojiKeyboard)
+        ) {
             activePanel = null
         }
         if (showsKaomoji) showsKaomoji = false
@@ -2053,6 +2674,10 @@ class KeyboardController(
                 if (session.isComposing) session.space()
                 session.clearPredictions()
                 showsKaomoji = true
+            }
+            KeyAction.EmojiKeyboard -> {
+                togglePanel(ToolbarPanel.EMOJI)
+                return
             }
             is KeyAction.CharacterKey -> {
                 val c = action.char
@@ -2067,6 +2692,45 @@ class KeyboardController(
                     session.type(c, touchSample = if (mode == KeyboardMode.LETTERS) touchSample else null)
                 }
             }
+            is KeyAction.T9Key -> {
+                session.typeT9Digit(action.digit)
+            }
+            KeyAction.T9Separator -> {
+                if (session.isComposing) {
+                    session.type("'")
+                }
+            }
+            KeyAction.T9SeparatorOrKaomoji -> {
+                if (session.isComposing) {
+                    session.type("'")
+                } else {
+                    session.clearPredictions()
+                    showsKaomoji = true
+                }
+            }
+            KeyAction.T9SelectSyllable -> {
+                if (session.isComposing && session.hasSyllableOptions) {
+                    session.toggleOrAdvanceSyllableSelection()
+                } else {
+                    session.insertLiteral("。")
+                }
+            }
+            KeyAction.T9EnglishMode -> {
+                if (session.isComposing) session.space()
+                session.clearPredictions()
+                t9FlickPopup = null
+                pendingFlickCrossTap = null
+                shift = ShiftState.OFF
+                englishMode = true
+            }
+            KeyAction.ExitEnglishMode -> {
+                session.clearPredictions()
+                t9FlickPopup = null
+                pendingFlickCrossTap = null
+                shift = ShiftState.OFF
+                englishMode = false
+            }
+            KeyAction.TallReturnBottom -> session.returnKey()
             KeyAction.Shift -> {
                 if (isSeparatorKeyActive) {
                     session.type("'")
@@ -2129,14 +2793,41 @@ class KeyboardController(
                 onDismissKeyboard?.invoke()
             }
             is KeyAction.Mode -> mode = action.mode
-            KeyAction.Kaomoji, KeyAction.Spacer -> {}
+            KeyAction.EmojiKeyboard -> {
+                togglePanel(ToolbarPanel.EMOJI)
+                return
+            }
+            KeyAction.Kaomoji,
+            KeyAction.Spacer,
+            is KeyAction.T9Key,
+            KeyAction.T9Separator,
+            KeyAction.T9SeparatorOrKaomoji,
+            KeyAction.T9SelectSyllable,
+            KeyAction.T9EnglishMode,
+            KeyAction.ExitEnglishMode,
+            KeyAction.TallReturnBottom -> {}
         }
         notifyStateChanged()
     }
 
+    fun closeEmojiKeyboard() {
+        feedback.uiTap()
+        t9FlickPopup = null
+        pendingFlickCrossTap = null
+        if (activePanel == ToolbarPanel.EMOJI) {
+            activePanel = null
+        }
+    }
+
     fun togglePanel(panel: ToolbarPanel) {
         feedback.uiTap()
+        showsSecondaryMenu = false
+        t9FlickPopup = null
+        pendingFlickCrossTap = null
         if (activePanel == panel) {
+            if (panel == ToolbarPanel.DICTIONARY) {
+                deactivateMandarinReverseLookup()
+            }
             activePanel = null
             return
         }
@@ -2145,7 +2836,16 @@ class KeyboardController(
             dictionaryQuery = ""
             dictionaryResults = emptyList()
         }
+        showsKaomoji = false
         isCandidatePanelExpanded = false
+        if (panel == ToolbarPanel.EMOJI) {
+            if (session.isComposing) {
+                session.space()
+            }
+            session.clearPredictions()
+            activePanel = ToolbarPanel.EMOJI
+            return
+        }
         if (panel == ToolbarPanel.CLIPBOARD) {
             ClipboardHistoryStore.shared.syncNow()
         } else {
@@ -2208,10 +2908,22 @@ class KeyboardController(
         activePanel = null
     }
 
+    fun selectSyllableOption(option: SyllableOption) {
+        flushPendingSpaceIfNeeded()
+        flushPendingReturnIfNeeded()
+        flushPendingVariantIfNeeded()
+        flushPendingFlickCrossIfNeeded()
+        commitPendingPresses()
+        feedback.candidateSelected()
+        session.selectSyllableOption(option)
+        notifyStateChanged()
+    }
+
     fun select(candidate: Candidate) {
         flushPendingSpaceIfNeeded()
         flushPendingReturnIfNeeded()
         flushPendingVariantIfNeeded()
+        flushPendingFlickCrossIfNeeded()
         commitPendingPresses()
         feedback.candidateSelected()
         if (showsKaomoji) {
@@ -2238,6 +2950,7 @@ class KeyboardController(
         flushPendingSpaceIfNeeded()
         flushPendingReturnIfNeeded()
         flushPendingVariantIfNeeded()
+        flushPendingFlickCrossIfNeeded()
         commitPendingPresses()
         showsKaomoji = false
         feedback.uiTap()

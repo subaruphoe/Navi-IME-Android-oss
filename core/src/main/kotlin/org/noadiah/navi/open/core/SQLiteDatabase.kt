@@ -16,12 +16,16 @@ interface SQLiteDatabase : Closeable {
     sealed class Value {
         data class Text(val value: String) : Value()
         data class IntVal(val value: Int) : Value()
+        data class Int64Val(val value: Long) : Value()
     }
 
     interface Row {
         fun string(index: Int): String
         fun optionalString(index: Int): String?
         fun int(index: Int): Int
+        fun optionalInt(index: Int): Int?
+        /** 將 `build_navi_t9.py` 編碼的 2-byte 大端音節 ID 序列解碼為空白分隔讀音字串與音節數。 */
+        fun decodeSyllables(index: Int, vocab: List<String>): Pair<String, Int>
     }
 
     fun query(sql: String, params: List<Value> = emptyList(), body: (Row) -> Unit)
@@ -76,6 +80,7 @@ class JdbcSQLiteDatabase(file: File) : SQLiteDatabase {
                 when (p) {
                     is SQLiteDatabase.Value.Text -> stmt.setString(idx, p.value)
                     is SQLiteDatabase.Value.IntVal -> stmt.setInt(idx, p.value)
+                    is SQLiteDatabase.Value.Int64Val -> stmt.setLong(idx, p.value)
                 }
             }
             stmt.executeQuery().use { rs ->
@@ -113,5 +118,28 @@ class JdbcSQLiteDatabase(file: File) : SQLiteDatabase {
         override fun string(index: Int): String = rs.getString(index + 1) ?: ""
         override fun optionalString(index: Int): String? = rs.getString(index + 1)
         override fun int(index: Int): Int = rs.getInt(index + 1)
+        override fun optionalInt(index: Int): Int? {
+            val v = rs.getInt(index + 1)
+            return if (rs.wasNull()) null else v
+        }
+
+        override fun decodeSyllables(index: Int, vocab: List<String>): Pair<String, Int> {
+            val bytes = rs.getBytes(index + 1) ?: return "" to 0
+            val sylCount = bytes.size ushr 1
+            if (sylCount <= 0) return "" to 0
+            if (sylCount == 1) {
+                val id = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+                return (if (id in vocab.indices) vocab[id] else "") to 1
+            }
+            val sb = StringBuilder(sylCount * 4)
+            for (idx in 0 until sylCount) {
+                if (idx > 0) sb.append(' ')
+                val id = ((bytes[idx * 2].toInt() and 0xFF) shl 8) or (bytes[idx * 2 + 1].toInt() and 0xFF)
+                if (id in vocab.indices) {
+                    sb.append(vocab[id])
+                }
+            }
+            return sb.toString() to sylCount
+        }
     }
 }

@@ -3,8 +3,10 @@ package org.noadiah.navi.open.data
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import org.noadiah.navi.open.BuildConfig
 import org.noadiah.navi.open.core.ClipboardHistoryStore
 import org.noadiah.navi.open.core.DomainPackManager
+import org.noadiah.navi.open.core.EmojiCatalog
 import org.noadiah.navi.open.core.EngineOptions
 import org.noadiah.navi.open.core.FunctionWordGroup
 import org.noadiah.navi.open.core.InputEngine
@@ -24,10 +26,15 @@ import java.util.concurrent.atomic.AtomicInteger
  * Android 平台資源與核心單例管理中心：
  * - 初始化 SQLite 工廠、檔案儲存目錄、`SharedPreferences`；
  * - 配置 Android 12+ 零系統提示橫幅（Zero-Toast）被動剪貼簿元數據監聽與主動面板單次讀取；
- * - 將 `assets/navi.sqlite`（`schema_version = 3`）原子解壓至本地，並在背景執行舊版記憶與專業領域包 v2 遷移。
+ * - 將 `assets/navi.sqlite`（`schema_version = 4`）與按需九鍵 `assets/navi_t9.sqlite`（`schema_version = 2`）原子解壓至本地，並在背景執行舊版記憶與專業領域包 v2 遷移。
  */
 object NaviRepository {
-    private const val EXPECTED_SCHEMA_VERSION = 3
+    private const val EXPECTED_SCHEMA_VERSION = 4
+    private const val EXPECTED_T9_SCHEMA_VERSION = 2
+    private const val DB_STAMP_KEY = "navi.db.stamp.v4"
+    private const val T9_DB_STAMP_KEY = "navi.t9db.stamp.v2"
+    private const val DB_HASH_TAG = "75938b90"
+    private const val T9_DB_HASH_TAG = "bd62d8b7"
 
     @Volatile
     private var initialized = false
@@ -38,6 +45,11 @@ object NaviRepository {
     var databaseFile: File? = null
         private set
 
+    @Volatile
+    var t9DatabaseFile: File? = null
+        private set
+
+    private val t9DbLock = Any()
     private var cachedGroups: List<FunctionWordGroup>? = null
     private val clipboardGeneration = AtomicInteger(1)
     private var lastObservedClipTimestamp: Long = -1L
@@ -64,6 +76,7 @@ object NaviRepository {
 
             databaseFile = prepareDatabaseFile(appContext)
             loadKaomoji(appContext)
+            loadEmojiCatalog(appContext)
             initialized = true
             scheduleBackgroundMaintenance(appContext)
         }
@@ -72,7 +85,6 @@ object NaviRepository {
     private fun configureClipboardProviders(appContext: Context) {
         val clipboardManager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 
-        // 被動元數據檢查：僅讀取 ClipDescription（不呼叫 primaryClip），在 Android 12+ 絕不觸發系統剪貼簿讀取提示。
         ClipboardHistoryStore.systemPasteboardMetadataProvider = {
             try {
                 val desc = clipboardManager?.primaryClipDescription
@@ -103,7 +115,6 @@ object NaviRepository {
             }
         }
 
-        // 主動單次讀取：僅在用戶點開「剪貼簿」面板或「管理剪貼簿」頁（syncNow）時呼叫一次。
         ClipboardHistoryStore.systemPasteboardOutcomeProvider = {
             try {
                 val clip = clipboardManager?.primaryClip
@@ -150,13 +161,19 @@ object NaviRepository {
         maintenanceExecutor.execute {
             try {
                 val db = databaseFile ?: prepareDatabaseFile(appContext)
+                prepareT9DatabaseFile(appContext)
                 if (db != null && db.exists()) {
                     kotlinx.coroutines.runBlocking {
                         DomainPackManager.shared.migrateInstalledPacksIfNeeded(db)
                     }
                     val mem = UserMemoryStore(NaviSettingsStore.defaults)
                     if (mem.needsLexiconMigration) {
-                        NaviLexiconEngine(databaseFile = db, options = EngineOptions.load(), memory = mem).use { engine ->
+                        NaviLexiconEngine(
+                            databaseFile = db,
+                            options = EngineOptions.load(),
+                            memory = mem,
+                            t9DatabaseFileProvider = { prepareT9DatabaseFile(appContext) }
+                        ).use { engine ->
                             engine.migrateUpgradedMemoryIfNeeded()
                         }
                     }
@@ -173,6 +190,14 @@ object NaviRepository {
         try {
             val text = context.assets.open("kaomoji.txt").bufferedReader().use { it.readText() }
             KaomojiLibrary.load(text)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun loadEmojiCatalog(context: Context) {
+        try {
+            val json = context.assets.open("emoji_catalog.json").bufferedReader().use { it.readText() }
+            EmojiCatalog.shared.ensureLoadedFromJson(json)
         } catch (_: Throwable) {
         }
     }
@@ -200,8 +225,11 @@ object NaviRepository {
             } catch (_: Throwable) {
                 -1L
             }
+            val expectedStamp = "${BuildConfig.VERSION_CODE}:$assetSize:$DB_HASH_TAG"
+            val currentStamp = NaviSettingsStore.defaults.getString(DB_STAMP_KEY)
             val needsCopy = !targetFile.exists() ||
                 targetFile.length() == 0L ||
+                currentStamp != expectedStamp ||
                 (assetSize > 0L && targetFile.length() != assetSize) ||
                 readDatabaseSchemaVersion(targetFile) != EXPECTED_SCHEMA_VERSION
 
@@ -216,6 +244,7 @@ object NaviRepository {
                     targetFile.delete()
                 }
                 tmpFile.renameTo(targetFile)
+                NaviSettingsStore.defaults.setString(DB_STAMP_KEY, expectedStamp)
                 cachedGroups = null
             }
             targetFile
@@ -224,12 +253,63 @@ object NaviRepository {
         }
     }
 
+    fun prepareT9DatabaseFile(context: Context): File? {
+        t9DatabaseFile?.takeIf { it.exists() && it.length() > 0L }?.let { return it }
+        synchronized(t9DbLock) {
+            t9DatabaseFile?.takeIf { it.exists() && it.length() > 0L }?.let { return it }
+            val appContext = context.applicationContext
+            val targetFile = File(appContext.filesDir, "navi_t9.sqlite")
+            return try {
+                val assetSize = try {
+                    appContext.assets.openFd("navi_t9.sqlite").use { it.length }
+                } catch (_: Throwable) {
+                    -1L
+                }
+                val expectedStamp = "${BuildConfig.VERSION_CODE}:$assetSize:$T9_DB_HASH_TAG"
+                val currentStamp = NaviSettingsStore.defaults.getString(T9_DB_STAMP_KEY)
+                val needsCopy = !targetFile.exists() ||
+                    targetFile.length() == 0L ||
+                    currentStamp != expectedStamp ||
+                    (assetSize > 0L && targetFile.length() != assetSize) ||
+                    readDatabaseSchemaVersion(targetFile) != EXPECTED_T9_SCHEMA_VERSION
+
+                if (needsCopy) {
+                    val tmpFile = File(appContext.filesDir, "navi_t9.sqlite.tmp")
+                    appContext.assets.open("navi_t9.sqlite").use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                        }
+                    }
+                    if (targetFile.exists()) {
+                        targetFile.delete()
+                    }
+                    tmpFile.renameTo(targetFile)
+                    NaviSettingsStore.defaults.setString(T9_DB_STAMP_KEY, expectedStamp)
+                }
+                t9DatabaseFile = targetFile
+                targetFile
+            } catch (_: Throwable) {
+                if (targetFile.exists() && targetFile.length() > 0L) {
+                    t9DatabaseFile = targetFile
+                    targetFile
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
     fun makeEngine(context: Context, options: EngineOptions = EngineOptions.load()): InputEngine {
         ensureInitialized(context)
+        val appContext = context.applicationContext
         val db = databaseFile
         if (db != null && db.exists()) {
             return try {
-                NaviLexiconEngine(databaseFile = db, options = options)
+                NaviLexiconEngine(
+                    databaseFile = db,
+                    options = options,
+                    t9DatabaseFileProvider = { prepareT9DatabaseFile(appContext) }
+                )
             } catch (_: Throwable) {
                 SampleLexiconEngine()
             }

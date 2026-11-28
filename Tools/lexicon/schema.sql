@@ -1,4 +1,4 @@
--- Navi 詞庫 schema v3（開源版）。設備端只讀（相容 SQLite 3.9+ / Android API 24+）。
+-- Navi 詞庫 schema v4（開源版）。設備端只讀（相容 SQLite 3.9+ / Android API 24+）。
 CREATE TABLE entry (
   id INTEGER PRIMARY KEY,
   text TEXT NOT NULL,             -- 繁體
@@ -22,14 +22,15 @@ CREATE INDEX entry_text ON entry(text);
 -- 詞庫中實際出現的音節（IME 索引形式），供切分器使用
 CREATE TABLE syllable (text TEXT PRIMARY KEY, count INTEGER NOT NULL) WITHOUT ROWID;
 
--- 普通話混打／反查（無空格鍵改用表達式索引，不重複佔用資料表本體空間）
+-- 普通話混打／反查（無空格鍵改用表達式索引，不重複佔用資料表本體空間；v4 新增 domain 標籤）
 CREATE TABLE mandarin (
   id INTEGER PRIMARY KEY,
   text TEXT NOT NULL,
   simp TEXT,                      -- 與 text 相同時存 NULL
   pinyin TEXT NOT NULL,
   initials TEXT NOT NULL,
-  score INTEGER NOT NULL
+  score INTEGER NOT NULL,
+  domain TEXT                     -- 專業領域詞庫標籤（religion/names/computing/science_tech/business/law/medicine）
 );
 CREATE INDEX mandarin_key ON mandarin(replace(pinyin, ' ', ''), score DESC);
 CREATE INDEX mandarin_initials ON mandarin(initials, score DESC);

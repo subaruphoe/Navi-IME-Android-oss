@@ -2,13 +2,13 @@
 
 # Navi IME for Android (Open Edition)
 
-**Navi 輸入法（Android 開源版）** 是一款為上海話／吳語打造的原生 Android 輸入法（支援吳語學堂拼音、吳語協會式、錢乃榮拼音，以及漢語拼音混打與反查）。
+**Navi 輸入法（Android 開源版）** 是一款為上海話／吳語打造的原生 Android 輸入法（支援 26 鍵與原生九鍵 T9、吳語學堂拼音、吳語協會式、錢乃榮拼音，以及漢語拼音混打與反查）。
 
-本開源倉庫完整公開了 Navi 輸入法的**核心工程架構、低延遲原生觸控手感與滑指修正、Material You 動態取色與參數化原生皮膚渲染、從多源上游語料建置 SQLite v3 詞庫到 Viterbi 整句組詞的完整管線**，可直接編譯安裝至模擬器或真機使用。
+本開源倉庫完整公開了 Navi 輸入法的**核心工程架構、低延遲原生觸控手感與滑指修正、26 鍵與獨立九鍵（T9）雙引擎架構、內建分類 Emoji 面板、Material You 動態取色與參數化原生皮膚渲染、從多源上游語料建置 SQLite v4 主詞庫與九鍵精簡詞庫到 Viterbi 整句組詞的完整管線**，可直接編譯安裝至模擬器或真機使用。
 
 - 官方網站：https://navi.noadiah.com
 - 線上詞庫：https://kasan.noadiah.com
-- iOS 開源倉庫：https://github.com/subaruphoe/Navi-IME-iOS-oss （與本倉庫共用完全一致的 SQLite schema v3 詞庫與雙端對齊音系／組字設計）
+- iOS 開源倉庫：https://github.com/subaruphoe/Navi-IME-iOS-oss （與本倉庫共用完全一致的 SQLite schema v4 / T9 v2 詞庫與雙端對齊音系／組字設計）
 
 ---
 

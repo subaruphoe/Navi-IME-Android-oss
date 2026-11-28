@@ -9,11 +9,14 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -26,6 +29,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +50,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInRoot
@@ -50,6 +58,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -82,11 +92,12 @@ fun NaviKeyboardView(
             }
         }
 
-        val resolvedTheme = resolveNaviKeyboardTheme(
+        val baseTheme = resolveNaviKeyboardTheme(
             skin = model.activeSkin,
             layoutClass = model.layoutClass,
             darkOverride = model.previewDarkOverride
         )
+        val resolvedTheme = if (model.usesT9Grid) baseTheme.applyingT9CompactMetrics() else baseTheme
 
         val materialScheme = remember(resolvedTheme) { resolvedTheme.toMaterialColorScheme() }
 
@@ -94,6 +105,7 @@ fun NaviKeyboardView(
             CompositionLocalProvider(LocalNaviKeyboardTheme provides resolvedTheme) {
                 ProvideTextStyle(value = LocalTextStyle.current.copy(fontFamily = resolvedTheme.fontFamily)) {
                     val theme = currentNaviKeyboardTheme()
+                    val showsT9Syllables = model.showsT9SyllableBar
                     val showsDictionaryPopup = model.activePanel == ToolbarPanel.DICTIONARY
                     val isReverseLookup = model.isMandarinReverseLookup
                     val baseBottomPadding = (bottomPadding ?: theme.dimensions.bottomPadding.dp).coerceAtLeast(6.dp)
@@ -108,12 +120,17 @@ fun NaviKeyboardView(
                         snapshotFlow { model.stateVersion }.collect { model.syncDisplayedCandidates() }
                     }
 
-                    LaunchedEffect(showsDictionaryPopup, isReverseLookup, theme.skin, model.layoutClass) {
+                    LaunchedEffect(
+                        showsT9Syllables,
+                        showsDictionaryPopup,
+                        isReverseLookup,
+                        baseTheme.skin,
+                        model.layoutClass,
+                        model.letterLayout,
+                        model.usesT9Grid
+                    ) {
                         model.onPreferredHeightChange?.invoke(
-                            theme.dimensions.height(
-                                showingDictionaryPopup = showsDictionaryPopup,
-                                isReverseLookup = isReverseLookup
-                            )
+                            model.controller.preferredHeight(baseTheme.dimensions)
                         )
                     }
 
@@ -125,44 +142,56 @@ fun NaviKeyboardView(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 6.dp, bottom = effectiveBottomPadding),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                .padding(top = 7.dp, bottom = effectiveBottomPadding),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            TopBar(
-                                model = model,
-                                modifier = Modifier.zIndex(0f)
-                            )
-
-                            // 詞典框與反查狀態切換直接改變高度，不做高度動畫（對齊 iOS §5）
-                            if (showsDictionaryPopup) {
-                                DictionaryPopupView(
+                            if (model.activePanel == ToolbarPanel.EMOJI) {
+                                val emojiPanelHeight = theme.topBarHeight + 2.dp + theme.keysAreaHeight
+                                EmojiKeyboardView(
                                     model = model,
-                                    modifier = Modifier.zIndex(2f)
+                                    panelHeight = emojiPanelHeight
                                 )
-                            }
+                            } else {
+                                if (showsT9Syllables) {
+                                    T9SyllableStripView(model = model)
+                                }
 
-                            val panelExpanded = model.isCandidatePanelExpanded
-                            val keysAlpha by animateFloatAsState(
-                                targetValue = if (panelExpanded) 0f else 1f,
-                                animationSpec = tween(220),
-                                label = "keysAreaFade"
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .zIndex(1f)
-                            ) {
-                                if (model.activePanel == ToolbarPanel.CLIPBOARD && !panelExpanded) {
-                                    ClipboardPanelView(model = model)
-                                } else {
-                                    KeyboardKeysView(
+                                TopBar(
+                                    model = model,
+                                    modifier = Modifier.zIndex(0f)
+                                )
+
+                                // 詞典框與反查狀態切換直接改變高度，不做高度動畫（對齊 iOS §5）
+                                if (showsDictionaryPopup) {
+                                    DictionaryPopupView(
                                         model = model,
-                                        modifier = Modifier.alpha(keysAlpha),
-                                        appliesSystemGestureExclusion = appliesNavigationBarsPadding && !panelExpanded
+                                        modifier = Modifier.zIndex(2f)
                                     )
                                 }
 
-                                CandidatePanelOverlay(model = model)
+                                val panelExpanded = model.isCandidatePanelExpanded
+                                val keysAlpha by animateFloatAsState(
+                                    targetValue = if (panelExpanded) 0f else 1f,
+                                    animationSpec = tween(220),
+                                    label = "keysAreaFade"
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .zIndex(if (model.t9FlickPopup != null) 3f else 1f)
+                                ) {
+                                    if (model.activePanel == ToolbarPanel.CLIPBOARD && !panelExpanded) {
+                                        ClipboardPanelView(model = model)
+                                    } else {
+                                        KeyboardKeysView(
+                                            model = model,
+                                            modifier = Modifier.alpha(keysAlpha),
+                                            appliesSystemGestureExclusion = appliesNavigationBarsPadding && !panelExpanded
+                                        )
+                                    }
+
+                                    CandidatePanelOverlay(model = model)
+                                }
                             }
                         }
 
@@ -253,11 +282,81 @@ private fun BoxScope.VariantMenuOverlay(
 }
 
 /**
- * 計算 Android `InputMethodService` 在 Edge-to-Edge（API 35+ 強制）與手勢／三鍵導覽下的安全底部留白：
- * - 在手勢導覽模式下，`WindowInsets.navigationBars` 僅回報底部細手勢橫條高度（約 24dp），
- *   但系統展開軟鍵盤時會在底部繪製完整高度（`navigation_bar_frame_height`，標準為 48dp）的 IME 工具列（左側收起 `⌄` 與右側切換輸入法 `🌐`）；
- * - 因此綜合讀取 `rootWindowInsets`（避免被 `InputMethodService` 父容器提前消費）、`navigationBars`、`mandatorySystemGestures`
- *   以及系統 `navigation_bar_frame_height`，確保三鍵導覽、手勢導覽與平板工作列皆不與最底排按鍵重疊，且底板背景自然延伸至螢幕最底緣。
+ * 九鍵組字期間獨立排在候選欄正上方的橫向「選讀音列」（對齊 iOS 原生九鍵樣式，如按 64 顯示 `mi  ni  ng  m  n  o`）：
+ * 點選任一讀音即鎖定首段拼音並自動插入 `'` 分隔符；配合左下角「選拼音」鍵可循環高亮並即時預覽對應候選，再點候選或按「選定」空白鍵一鍵鎖定。
+ */
+@Composable
+fun T9SyllableStripView(
+    model: KeyboardViewModel,
+    modifier: Modifier = Modifier
+) {
+    val theme = currentNaviKeyboardTheme()
+    val options = model.syllableOptions
+    val isSelecting = model.isSelectingSyllable
+    val highlightedIdx = model.highlightedSyllableIndex
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(options.firstOrNull()?.id) {
+        if (options.isNotEmpty()) {
+            listState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(isSelecting, highlightedIdx, options.size) {
+        if (isSelecting && highlightedIdx in options.indices) {
+            listState.animateScrollToItem(highlightedIdx)
+        }
+    }
+
+    LazyRow(
+        state = listState,
+        modifier = modifier
+            .fillMaxWidth()
+            .height(theme.t9SyllableBarHeight),
+        contentPadding = PaddingValues(horizontal = theme.horizontalPadding + 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        itemsIndexed(
+            items = options,
+            key = { index, opt -> "${index}_${opt.id}" }
+        ) { index, option ->
+            val isHighlighted = isSelecting && index == highlightedIdx
+            Box(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(CircleShape)
+                    .let { mod ->
+                        if (isHighlighted) {
+                            mod.background(color = theme.capsuleFill, shape = CircleShape)
+                                .let { m ->
+                                    if (theme.capsuleBorderColor != Color.Transparent) {
+                                        m.border(1.dp, theme.capsuleBorderColor, CircleShape)
+                                    } else m
+                                }
+                        } else mod
+                    }
+                    .clickable { model.selectSyllableOption(option) }
+                    .semantics { contentDescription = "拼音：${option.text}" }
+                    .padding(horizontal = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = option.text,
+                    fontSize = 16.5.sp,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = if (isHighlighted) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isHighlighted) theme.primaryCandidateTextColor else theme.primaryTextColor,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 計算 Android `InputMethodService` 在 Edge-to-Edge（API 35+ 強制）與手勢／三鍵導覽下的安全底部留白。
  */
 @Composable
 private fun rememberImeSystemBottomInset(): Dp {

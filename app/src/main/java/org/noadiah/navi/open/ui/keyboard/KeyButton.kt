@@ -6,7 +6,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,6 +41,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -46,12 +49,11 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
@@ -63,16 +65,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import org.noadiah.navi.open.R
+import org.noadiah.navi.open.core.FlickDirection
 import org.noadiah.navi.open.core.KeyAction
 import org.noadiah.navi.open.core.KeyCapStyle
 import org.noadiah.navi.open.core.KeyPoint
 import org.noadiah.navi.open.core.KeySpec
+import org.noadiah.navi.open.core.KeyboardLayoutClass
 import org.noadiah.navi.open.core.KeyboardMode
+import org.noadiah.navi.open.core.LetterLayout
 import org.noadiah.navi.open.core.NaviI18n
 import org.noadiah.navi.open.core.ResolvedKeyTouch
 import org.noadiah.navi.open.core.ScriptOutput
 import org.noadiah.navi.open.core.ShiftState
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -87,9 +93,10 @@ data class KeyHitInsets(
 )
 
 /**
- * 單個按鍵視圖（對齊 iOS Build 24 全部 5 種皮膚鍵帽造型、雙層容錯取樣、滑指修正與平板 Flick-Down）：
+ * 單個按鍵視圖（支援 26 鍵、緊湊 5 欄九鍵與平板 11 鍵全寬佈局）：
  * - 支援 `FLAT`（Material You）、`MANUSCRIPT_SEAL`（塔納赫古卷欄線與雙線印章）、`TACTILE_3D`（青鳥立體下沉）、
  *   `GLAZED`（青瓷／白玉蘭釉面高光）、`TYPEWRITER_RING`（老洋行雙層金屬圈）；
+ * - 支援九鍵雙行高「確認」鍵（`spansTwoRows`）與四向十字滑動標點鍵（`flickCross`）；
  * - 正常按壓（`>= 18ms`）於抬手瞬間 `0ms` 立即回彈，極短觸擊補齊 `18ms` 視覺閃現；
  * - 平板全寬佈局支援向下輕掃（Flick-Down）直接輸出頂部快捷數字／標點。
  */
@@ -98,6 +105,11 @@ fun KeyButton(
     spec: KeySpec,
     widthDp: Dp,
     model: KeyboardViewModel,
+    heightDp: Dp = currentNaviKeyboardTheme().keyHeight,
+    rowIndex: Int = 0,
+    colIndex: Int = 0,
+    visualMinX: Double = 0.0,
+    visualWidth: Double = widthDp.value.toDouble(),
     hitInsets: KeyHitInsets = KeyHitInsets(),
     topRightHint: String? = null,
     flickHint: String? = spec.flickDown,
@@ -107,23 +119,27 @@ fun KeyButton(
     val theme = currentNaviKeyboardTheme()
     val density = LocalDensity.current
 
-    if (spec.action == KeyAction.Spacer) {
-        Box(modifier = Modifier.width(widthDp).height(theme.keyHeight))
+    if (spec.action == KeyAction.Spacer || spec.action == KeyAction.TallReturnBottom) {
+        Box(modifier = Modifier.width(widthDp).height(heightDp))
         return
     }
 
     val scope = rememberCoroutineScope()
-    var isPressed by remember(spec.id, model.mode) { mutableStateOf(false) }
-    var activeFlickPreview by remember(spec.id, model.mode) { mutableStateOf<String?>(null) }
+    var isPressed by remember(spec.id, model.mode, model.letterLayout, model.englishMode) { mutableStateOf(false) }
+    var activeFlickPreview by remember(spec.id, model.mode, model.letterLayout) { mutableStateOf<String?>(null) }
     var pressStartMs by remember(spec.id) { mutableStateOf(0L) }
     var releaseJob by remember(spec.id) { mutableStateOf<Job?>(null) }
     var repeatJob by remember(spec.id) { mutableStateOf<Job?>(null) }
 
     val currentSpec by rememberUpdatedState(spec)
+    val currentRowIndex by rememberUpdatedState(rowIndex)
+    val currentColIndex by rememberUpdatedState(colIndex)
+    val currentVisualMinX by rememberUpdatedState(visualMinX)
+    val currentVisualWidth by rememberUpdatedState(visualWidth)
     val currentResolveTouchAt by rememberUpdatedState(resolveTouchAt)
     val currentKeyAtRootOffset by rememberUpdatedState(keyAtRootOffset)
 
-    DisposableEffect(spec.id, model.mode) {
+    DisposableEffect(spec.id, model.mode, model.letterLayout, model.englishMode) {
         onDispose {
             releaseJob?.cancel()
             repeatJob?.cancel()
@@ -132,13 +148,17 @@ fun KeyButton(
 
     val isReturnKey = spec.action == KeyAction.ReturnKey
     val isProminentReturnKey = isReturnKey && model.isReturnKeyProminent
+    val isAccentReturnKey = if (spec.spansTwoRows) isProminentReturnKey else isReturnKey
     val isBottomPunctuation = spec.id == "bottom.comma" || spec.id == "bottom.period"
-    val isToneKey = spec.id == "bottom.tone"
+    val isToneKey = spec.id == "bottom.tone" || spec.id == "t9.tone"
     val isShiftHighlighted = spec.action == KeyAction.Shift &&
         (model.isSeparatorKeyActive || model.shift != ShiftState.OFF)
 
     val isFunctionKey = when (spec.action) {
         is KeyAction.CharacterKey -> isBottomPunctuation || isToneKey
+        is KeyAction.T9Key -> false
+        KeyAction.T9SeparatorOrKaomoji -> model.isComposing
+        KeyAction.T9SelectSyllable -> model.isComposing && model.hasSyllableOptions
         KeyAction.Space -> false
         KeyAction.Kaomoji -> false
         else -> true
@@ -146,7 +166,7 @@ fun KeyButton(
 
     val fill = when {
         isProminentReturnKey -> if (isPressed) theme.prominentReturnKeyPressedFill else theme.prominentReturnKeyFill
-        isReturnKey -> if (isPressed) theme.returnKeyPressedFill else theme.returnKeyFill
+        isAccentReturnKey -> if (isPressed) theme.returnKeyPressedFill else theme.returnKeyFill
         isShiftHighlighted -> if (isPressed) theme.pressedKeyFill else theme.activeFunctionKeyFill
         isPressed -> theme.pressedKeyFill
         isFunctionKey -> theme.functionKeyFill
@@ -155,7 +175,7 @@ fun KeyButton(
 
     val foregroundColor = when {
         isProminentReturnKey -> theme.prominentReturnKeyTextColor
-        isReturnKey -> theme.returnKeyTextColor
+        isAccentReturnKey -> theme.returnKeyTextColor
         isShiftHighlighted -> theme.activeFunctionTextColor
         isFunctionKey -> theme.functionTextColor
         else -> theme.primaryTextColor
@@ -166,6 +186,9 @@ fun KeyButton(
     val calloutText: String? = if (
         model.showsKeyCallouts &&
         !isPadFull &&
+        !model.usesT9Grid &&
+        spec.labelOverride == null &&
+        spec.flickCross == null &&
         model.variantMenu == null &&
         isPressed &&
         keyAction is KeyAction.CharacterKey &&
@@ -176,8 +199,29 @@ fun KeyButton(
         null
     }
 
+    val labelOverride = spec.labelOverride
     val accessibilityLabelText = when (val act = spec.action) {
-        is KeyAction.CharacterKey -> if (act.char == "´") NaviI18n.text("聲調撳鈕", model.uiScript) else model.displayText(act.char)
+        is KeyAction.CharacterKey -> when {
+            labelOverride != null -> labelOverride
+            act.char == "´" -> NaviI18n.text("聲調撳鈕", model.uiScript)
+            else -> model.displayText(act.char)
+        }
+        is KeyAction.T9Key -> "${act.letters}（${act.digit}）"
+        KeyAction.T9Separator -> NaviI18n.text("分隔", model.uiScript)
+        KeyAction.T9SeparatorOrKaomoji -> if (model.isComposing) {
+            NaviI18n.text("分隔", model.uiScript)
+        } else {
+            NaviI18n.text("顏文字", model.uiScript)
+        }
+        KeyAction.T9SelectSyllable -> if (model.isComposing && model.hasSyllableOptions) {
+            NaviI18n.text("選拼音", model.uiScript)
+        } else {
+            "。"
+        }
+        KeyAction.T9EnglishMode -> "ABC"
+        KeyAction.ExitEnglishMode -> NaviI18n.text("上海閑話", model.uiScript)
+        KeyAction.EmojiKeyboard -> NaviI18n.text("表情", model.uiScript)
+        KeyAction.TallReturnBottom -> ""
         KeyAction.Shift -> if (model.isSeparatorKeyActive) NaviI18n.text("分詞", model.uiScript) else "Shift"
         KeyAction.Delete -> NaviI18n.text("揩脫", model.uiScript)
         KeyAction.Space -> model.spaceTitle
@@ -185,15 +229,17 @@ fun KeyButton(
         KeyAction.NextKeyboard -> NaviI18n.text("下隻鍵盤", model.uiScript)
         KeyAction.DismissKeyboard -> NaviI18n.text("收起鍵盤", model.uiScript)
         KeyAction.Kaomoji -> NaviI18n.text("顏文字", model.uiScript)
-        is KeyAction.Mode -> when (act.mode) {
+        is KeyAction.Mode -> spec.labelOverride ?: when (act.mode) {
             KeyboardMode.LETTERS -> "ABC"
             KeyboardMode.NUMBERS -> "123"
-            KeyboardMode.SYMBOLS -> "=\\<"
+            KeyboardMode.SYMBOLS -> "#+="
         }
         KeyAction.Spacer -> ""
     }
 
-    val isPillKey = theme.capStyle == KeyCapStyle.FLAT && (isReturnKey || spec.id == "bottom.mode")
+    val isPillKey = theme.capStyle == KeyCapStyle.FLAT &&
+        !spec.spansTwoRows &&
+        isReturnKey
     val cornerRadius = if (isPillKey) theme.pillCornerRadius else theme.keyCornerRadius
     val keyShape = RoundedCornerShape(cornerRadius)
 
@@ -220,7 +266,7 @@ fun KeyButton(
     Box(
         modifier = Modifier
             .width(widthDp)
-            .height(theme.keyHeight)
+            .height(heightDp)
             .zIndex(if (calloutText != null) 1f else 0f)
             .onGloballyPositioned { keyBounds = it.boundsInRoot() }
             .semantics {
@@ -231,7 +277,7 @@ fun KeyButton(
                     true
                 }
             }
-            .pointerInput(spec.id, model.mode, isPadFull) {
+            .pointerInput(spec.id, model.mode, model.letterLayout, isPadFull) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
@@ -244,21 +290,85 @@ fun KeyButton(
                     isPressed = true
 
                     val action = currentSpec.action
-                    val variantItems = variantOptionsFor(currentSpec, model)
+                    val crossSpec = currentSpec.flickCross
+                    val variantItems = if (crossSpec == null) variantOptionsFor(currentSpec, model) else null
                     val flickString = currentSpec.flickDown
                     val flickThresholdPx = with(density) {
                         max(18f, theme.keyHeight.value * 0.34f).dp.toPx()
                     }
 
                     when {
+                        crossSpec != null -> {
+                            model.beginFlickCrossKeyPress(
+                                spec = crossSpec,
+                                primaryAction = action,
+                                row = currentRowIndex,
+                                col = currentColIndex,
+                                visualMinX = currentVisualMinX,
+                                visualWidth = currentVisualWidth,
+                                timeMs = downTimeMs
+                            )
+                            var direction = FlickDirection.CENTER
+                            var longPressed = false
+                            val activateDistPx = with(density) { 13.dp.toPx() }
+                            val cancelDistPx = with(density) { 9.dp.toPx() }
+                            val guideJob = scope.launch {
+                                delay(220L)
+                                longPressed = true
+                                if (direction == FlickDirection.CENTER) {
+                                    model.showFlickCrossGuide()
+                                }
+                            }
+                            var released = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    released = true
+                                    break
+                                }
+                                val rawDx = change.position.x - down.position.x
+                                val rawDy = change.position.y - down.position.y
+                                val dist = hypot(rawDx, rawDy)
+                                val nextDirection = when {
+                                    dist >= activateDistPx -> {
+                                        guideJob.cancel()
+                                        if (abs(rawDx) >= abs(rawDy)) {
+                                            if (rawDx < 0f) FlickDirection.LEFT else FlickDirection.RIGHT
+                                        } else if (rawDy < 0f) {
+                                            FlickDirection.UP
+                                        } else if (crossSpec.down != null) {
+                                            FlickDirection.DOWN
+                                        } else if (abs(rawDx) >= activateDistPx) {
+                                            if (rawDx < 0f) FlickDirection.LEFT else FlickDirection.RIGHT
+                                        } else {
+                                            FlickDirection.CENTER
+                                        }
+                                    }
+                                    dist <= cancelDistPx -> FlickDirection.CENTER
+                                    else -> direction
+                                }
+                                if (nextDirection != direction) {
+                                    direction = nextDirection
+                                    model.updateFlickCrossDirection(nextDirection, isLongPressed = longPressed)
+                                }
+                            }
+                            guideJob.cancel()
+                            if (released) {
+                                model.endFlickCrossKeyPress()
+                            } else {
+                                model.cancelFlickCrossKeyPress()
+                            }
+                        }
+
                         action == KeyAction.Delete -> {
                             model.pressBegan(KeyAction.Delete, timeMs = downTimeMs)
                             repeatJob?.cancel()
                             repeatJob = scope.launch {
-                                delay(400L)
+                                delay(380L)
                                 while (isActive) {
                                     if (!model.performRepeatDelete()) break
-                                    delay(70L)
+                                    delay(65L)
                                 }
                             }
                             waitForUpOrCancellation()
@@ -270,7 +380,7 @@ fun KeyButton(
                             val token = model.pressBegan(action, timeMs = downTimeMs)
                             var longPressTriggered = false
                             val longPressJob = scope.launch {
-                                delay(400L)
+                                delay(350L)
                                 if (model.handleLongPressReturn()) {
                                     longPressTriggered = true
                                 }
@@ -287,14 +397,21 @@ fun KeyButton(
                         }
 
                         action == KeyAction.Space -> {
+                            val committedComposing = model.beginSpacePress(timeMs = downTimeMs)
                             var cursorMode = false
                             var lastX = down.position.x
                             var accumulated = 0f
                             val stepPx = with(density) { 9.dp.toPx() }
-                            val longPressJob = scope.launch {
-                                delay(400L)
-                                cursorMode = true
-                                accumulated = 0f
+                            val dragActivatePx = with(density) { 10.dp.toPx() }
+                            val longPressJob = if (!committedComposing) {
+                                scope.launch {
+                                    delay(300L)
+                                    cursorMode = true
+                                    accumulated = 0f
+                                    model.activateTrackpadMode()
+                                }
+                            } else {
+                                null
                             }
                             var released = false
                             while (true) {
@@ -303,6 +420,13 @@ fun KeyButton(
                                 if (!change.pressed) {
                                     released = true
                                     break
+                                }
+                                if (!committedComposing && !cursorMode && abs(change.position.x - down.position.x) >= dragActivatePx) {
+                                    longPressJob?.cancel()
+                                    cursorMode = true
+                                    accumulated = 0f
+                                    lastX = change.position.x
+                                    model.activateTrackpadMode()
                                 }
                                 if (cursorMode) {
                                     accumulated += change.position.x - lastX
@@ -314,10 +438,11 @@ fun KeyButton(
                                 }
                                 lastX = change.position.x
                             }
-                            longPressJob.cancel()
-                            if (!cursorMode && released) {
-                                val token = model.pressBegan(action, timeMs = downTimeMs)
-                                model.pressEnded(token, action)
+                            longPressJob?.cancel()
+                            if (released) {
+                                model.endSpacePress()
+                            } else {
+                                model.cancelSpacePress()
                             }
                         }
 
@@ -412,19 +537,29 @@ fun KeyButton(
                                 }
 
                                 val bounds = keyBounds
-                                if (!flickActive && bounds != null && currentAction is KeyAction.CharacterKey) {
-                                    val rootPos = Offset(bounds.left + change.position.x, bounds.top + change.position.y)
+                                if (!flickActive && bounds != null && (currentAction is KeyAction.CharacterKey || currentAction is KeyAction.T9Key)) {
                                     val marginPx = with(density) { 28.dp.toPx() }
                                     if (change.position.y < -marginPx * 1.6f || change.position.y > bounds.height + marginPx * 1.6f) {
                                         cancelledOutside = true
                                     } else {
                                         cancelledOutside = false
                                         val heldMs = System.currentTimeMillis() - downTimeMs
-                                        if (heldMs >= slideThresholdMs) {
+                                        if (!model.usesT9Grid &&
+                                            model.letterLayout != LetterLayout.T9 &&
+                                            !currentSpec.constantHitArea &&
+                                            currentAction is KeyAction.CharacterKey &&
+                                            heldMs >= slideThresholdMs
+                                        ) {
+                                            val rootPos = Offset(bounds.left + change.position.x, bounds.top + change.position.y)
                                             val hit = currentKeyAtRootOffset?.invoke(rootPos)
                                             val targetSpec = hit?.first
                                             val targetAct = targetSpec?.action
-                                            if (targetAct is KeyAction.CharacterKey && targetAct != currentAction) {
+                                            if (targetSpec != null &&
+                                                !targetSpec.constantHitArea &&
+                                                targetAct is KeyAction.CharacterKey &&
+                                                targetSpec.variants.isEmpty() &&
+                                                targetAct != currentAction
+                                            ) {
                                                 currentAction = targetAct
                                                 model.retargetPendingPress(token, targetAct, hit.second?.touchSample)
                                             }
@@ -448,11 +583,12 @@ fun KeyButton(
     ) {
         KeyCapSurface(
             theme = theme,
+            capHeight = heightDp,
             fill = fill,
             keyShape = keyShape,
             cornerRadius = cornerRadius,
             isPressed = isPressed,
-            isReturnKey = isReturnKey
+            isAccentReturnKey = isAccentReturnKey
         ) {
             if (!flickHint.isNullOrEmpty() && activeFlickPreview == null) {
                 Text(
@@ -511,11 +647,12 @@ fun KeyButton(
 @Composable
 private fun KeyCapSurface(
     theme: NaviKeyboardTheme,
+    capHeight: Dp,
     fill: Color,
     keyShape: RoundedCornerShape,
     cornerRadius: Dp,
     isPressed: Boolean,
-    isReturnKey: Boolean,
+    isAccentReturnKey: Boolean,
     content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit
 ) {
     when (theme.capStyle) {
@@ -529,6 +666,30 @@ private fun KeyCapSurface(
             )
         }
 
+        KeyCapStyle.TACTILE_3D -> {
+            val lipDp = 2.5.dp
+            val lipColor = if (isAccentReturnKey) theme.returnKeyBottomLipColor else theme.keyBottomLipColor
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (!isPressed) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(color = lipColor, shape = keyShape)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height((capHeight - lipDp).coerceAtLeast(1.dp))
+                        .offset(y = if (isPressed) lipDp else 0.dp)
+                        .background(color = fill, shape = keyShape)
+                        .border(width = 1.dp, color = if (isAccentReturnKey) lipColor else theme.keyBorderColor, shape = keyShape),
+                    contentAlignment = Alignment.Center,
+                    content = content
+                )
+            }
+        }
+
         KeyCapStyle.MANUSCRIPT_SEAL -> {
             Box(
                 modifier = Modifier
@@ -536,12 +697,12 @@ private fun KeyCapSurface(
                     .background(color = fill, shape = keyShape)
                     .border(
                         width = 0.8.dp,
-                        color = if (isReturnKey) Color(0xFFFCF8F0).copy(alpha = 0.45f) else theme.keyBorderColor,
+                        color = if (isAccentReturnKey) Color(0xFFFCF8F0).copy(alpha = 0.45f) else theme.keyBorderColor,
                         shape = keyShape
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                if (isReturnKey) {
+                if (isAccentReturnKey) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -566,6 +727,50 @@ private fun KeyCapSurface(
                 content()
             }
         }
+
+        KeyCapStyle.GLAZED -> {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(color = fill, shape = keyShape)
+                    .border(
+                        width = 0.85.dp,
+                        color = if (isAccentReturnKey) Color.White.copy(alpha = 0.22f) else theme.keyBorderColor,
+                        shape = keyShape
+                    )
+                    .clip(keyShape),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!isPressed && !isAccentReturnKey) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(theme.keyHighlightColor)
+                    )
+                }
+                content()
+            }
+        }
+
+        KeyCapStyle.TYPEWRITER_RING -> {
+            val innerShape = RoundedCornerShape((cornerRadius - 2.dp).coerceAtLeast(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(color = theme.keyRingOuterColor, shape = keyShape)
+                    .padding(1.8.dp)
+                    .background(color = fill, shape = innerShape)
+                    .border(
+                        width = 0.8.dp,
+                        color = if (isAccentReturnKey) Color.White.copy(alpha = 0.35f) else theme.keyBorderColor,
+                        shape = innerShape
+                    ),
+                contentAlignment = Alignment.Center,
+                content = content
+            )
+        }
     }
 }
 
@@ -579,9 +784,53 @@ private fun KeyLabel(
     hasTopFlickHint: Boolean = false
 ) {
     val yBias = if (hasTopFlickHint) 4.dp else 0.dp
+    val t9Weight = if (theme.capStyle == KeyCapStyle.TACTILE_3D) FontWeight.SemiBold else FontWeight.Normal
+
+    val labelOverride = spec.labelOverride
     when (val action = spec.action) {
         is KeyAction.CharacterKey -> {
             when {
+                labelOverride != null -> {
+                    if (spec.id == "t9.1.punct") {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = ",",
+                                fontSize = 16.5.sp,
+                                fontFamily = theme.fontFamily,
+                                fontWeight = t9Weight,
+                                color = foregroundColor
+                            )
+                            Box(modifier = Modifier.width(8.dp), contentAlignment = Alignment.CenterStart) {
+                                Text(
+                                    text = "。",
+                                    fontSize = 16.5.sp,
+                                    fontFamily = theme.fontFamily,
+                                    fontWeight = t9Weight,
+                                    color = foregroundColor
+                                )
+                            }
+                            Text(
+                                text = "?!",
+                                fontSize = 16.5.sp,
+                                fontFamily = theme.fontFamily,
+                                fontWeight = t9Weight,
+                                color = foregroundColor
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = labelOverride,
+                            fontSize = 16.5.sp,
+                            fontFamily = theme.fontFamily,
+                            fontWeight = t9Weight,
+                            letterSpacing = 0.5.sp,
+                            color = foregroundColor
+                        )
+                    }
+                }
                 action.char == "´" -> {
                     Text(
                         text = "´",
@@ -637,6 +886,105 @@ private fun KeyLabel(
             }
         }
 
+        is KeyAction.T9Key -> {
+            Text(
+                text = action.letters,
+                fontSize = 16.5.sp,
+                fontFamily = theme.fontFamily,
+                fontWeight = t9Weight,
+                letterSpacing = if (action.letters.length >= 4) 1.8.sp else 2.2.sp,
+                color = foregroundColor
+            )
+        }
+
+        KeyAction.T9Separator -> {
+            Text(
+                text = NaviI18n.text("分隔", model.uiScript),
+                fontSize = 16.5.sp,
+                fontFamily = theme.fontFamily,
+                fontWeight = t9Weight,
+                color = foregroundColor,
+                modifier = Modifier.alpha(if (model.isComposing) 1f else 0.38f)
+            )
+        }
+
+        KeyAction.T9SeparatorOrKaomoji -> {
+            if (model.isComposing) {
+                Text(
+                    text = NaviI18n.text("分隔", model.uiScript),
+                    fontSize = 16.5.sp,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = t9Weight,
+                    color = foregroundColor
+                )
+            } else {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_kaomoji),
+                    contentDescription = null,
+                    tint = theme.primaryTextColor,
+                    modifier = Modifier.size(width = 28.dp, height = 32.dp)
+                )
+            }
+        }
+
+        KeyAction.T9SelectSyllable -> {
+            if (model.isComposing && model.hasSyllableOptions) {
+                Text(
+                    text = NaviI18n.text("選拼音", model.uiScript),
+                    fontSize = 16.5.sp,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = if (model.isSelectingSyllable) FontWeight.SemiBold else t9Weight,
+                    color = foregroundColor
+                )
+            } else {
+                Canvas(modifier = Modifier.size(10.dp)) {
+                    drawCircle(
+                        color = foregroundColor,
+                        radius = 3.1.dp.toPx(),
+                        style = Stroke(width = 1.6.dp.toPx())
+                    )
+                }
+            }
+        }
+
+        KeyAction.T9EnglishMode -> {
+            Text(
+                text = "ABC",
+                fontSize = 16.5.sp,
+                fontFamily = theme.fontFamily,
+                fontWeight = t9Weight,
+                color = foregroundColor
+            )
+        }
+
+        KeyAction.ExitEnglishMode -> {
+            Text(
+                text = if (model.script == ScriptOutput.TRADITIONAL) "滬" else "沪",
+                fontSize = theme.functionFontSize,
+                fontFamily = theme.fontFamily,
+                fontWeight = FontWeight.Medium,
+                color = foregroundColor
+            )
+        }
+
+        KeyAction.EmojiKeyboard -> {
+            val emojiIconSize = when (theme.dimensions.layoutClass) {
+                KeyboardLayoutClass.PAD_LANDSCAPE -> 23.dp
+                KeyboardLayoutClass.PAD_PORTRAIT -> 21.5.dp
+                KeyboardLayoutClass.COMPACT -> 20.dp
+            }
+            Icon(
+                painter = painterResource(
+                    id = if (theme.isDark) R.drawable.ic_emoji_key_dark else R.drawable.ic_emoji_key_light
+                ),
+                contentDescription = null,
+                tint = foregroundColor,
+                modifier = Modifier.size(emojiIconSize)
+            )
+        }
+
+        KeyAction.TallReturnBottom -> {}
+
         KeyAction.Shift -> {
             if (model.isSeparatorKeyActive) {
                 PersianZWNJSymbol(color = foregroundColor)
@@ -672,50 +1020,70 @@ private fun KeyLabel(
         }
 
         KeyAction.Space -> {
-            Box(modifier = Modifier.fillMaxSize()) {
-                if (model.isMandarinReverseLookup && !model.isComposing) {
-                    Text(
-                        text = model.spaceTitle,
-                        fontSize = 13.5.sp,
-                        fontFamily = theme.fontFamily,
-                        fontWeight = FontWeight.Medium,
-                        color = theme.secondaryTextColor,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                } else {
-                    Text(
-                        text = when {
-                            model.englishMode -> "ABC"
-                            model.script == ScriptOutput.TRADITIONAL -> "滬"
-                            else -> "沪"
-                        },
-                        fontSize = 11.sp,
-                        fontFamily = theme.fontFamily,
-                        fontWeight = FontWeight.Normal,
-                        color = theme.secondaryTextColor.copy(alpha = 0.78f),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 10.dp, bottom = 5.dp)
-                    )
+            if (model.usesT9Grid && model.isComposing) {
+                Text(
+                    text = model.spaceTitle,
+                    fontSize = 16.5.sp,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = t9Weight,
+                    color = foregroundColor
+                )
+            } else {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (model.isMandarinReverseLookup && !model.isComposing) {
+                        Text(
+                            text = model.spaceTitle,
+                            fontSize = 13.5.sp,
+                            fontFamily = theme.fontFamily,
+                            fontWeight = FontWeight.Medium,
+                            color = theme.secondaryTextColor,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    } else {
+                        Text(
+                            text = when {
+                                model.englishMode -> "ABC"
+                                model.script == ScriptOutput.TRADITIONAL -> "滬"
+                                else -> "沪"
+                            },
+                            fontSize = 11.sp,
+                            fontFamily = theme.fontFamily,
+                            fontWeight = FontWeight.Normal,
+                            color = theme.secondaryTextColor.copy(alpha = 0.78f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 10.dp, bottom = 5.dp)
+                        )
+                    }
                 }
             }
         }
 
         KeyAction.ReturnKey -> {
-            val icon = when (model.returnSymbolName) {
-                "magnifyingglass" -> Icons.Default.Search
-                "arrow.right" -> Icons.AutoMirrored.Filled.ArrowForward
-                "paperplane.fill", "arrow.up" -> Icons.AutoMirrored.Filled.Send
-                "checkmark" -> Icons.Default.Check
-                "phone.fill" -> Icons.Default.Call
-                else -> Icons.AutoMirrored.Filled.KeyboardReturn
+            if (spec.spansTwoRows && model.isComposing && !model.isForcingNewlineReturn) {
+                Text(
+                    text = model.returnTitle,
+                    fontSize = 16.5.sp,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = if (isProminentReturnKey) FontWeight.Medium else t9Weight,
+                    color = foregroundColor
+                )
+            } else {
+                val icon = when (model.returnSymbolName) {
+                    "magnifyingglass" -> Icons.Default.Search
+                    "arrow.right" -> Icons.AutoMirrored.Filled.ArrowForward
+                    "paperplane.fill", "arrow.up" -> Icons.AutoMirrored.Filled.Send
+                    "checkmark" -> Icons.Default.Check
+                    "phone.fill" -> Icons.Default.Call
+                    else -> Icons.AutoMirrored.Filled.KeyboardReturn
+                }
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = foregroundColor,
+                    modifier = Modifier.size(if (isProminentReturnKey) 21.dp else 20.dp)
+                )
             }
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = foregroundColor,
-                modifier = Modifier.size(if (isProminentReturnKey) 21.dp else 20.dp)
-            )
         }
 
         KeyAction.NextKeyboard -> {
@@ -737,28 +1105,39 @@ private fun KeyLabel(
         }
 
         KeyAction.Kaomoji -> {
-            Text(
-                text = "^_^",
-                fontSize = theme.functionFontSize,
-                fontFamily = theme.fontFamily,
-                fontWeight = FontWeight.Medium,
-                color = theme.primaryTextColor
+            Icon(
+                painter = painterResource(id = R.drawable.ic_kaomoji),
+                contentDescription = null,
+                tint = theme.primaryTextColor,
+                modifier = Modifier.size(width = 33.dp, height = 37.dp)
             )
         }
 
         is KeyAction.Mode -> {
-            val label = when (action.mode) {
-                KeyboardMode.LETTERS -> "ABC"
-                KeyboardMode.NUMBERS -> "?123"
-                KeyboardMode.SYMBOLS -> "=\\<"
+            if (spec.labelOverride != null) {
+                Text(
+                    text = spec.labelOverride!!,
+                    fontSize = theme.functionFontSize,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = foregroundColor
+                )
+            } else if (action.mode == KeyboardMode.SYMBOLS) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_symbols_mode),
+                    contentDescription = null,
+                    tint = foregroundColor,
+                    modifier = Modifier.size(width = 31.dp, height = 17.dp)
+                )
+            } else {
+                Text(
+                    text = if (action.mode == KeyboardMode.LETTERS) "ABC" else "123",
+                    fontSize = theme.functionFontSize,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = foregroundColor
+                )
             }
-            Text(
-                text = label,
-                fontSize = theme.functionFontSize,
-                fontFamily = theme.fontFamily,
-                fontWeight = FontWeight.Medium,
-                color = foregroundColor
-            )
         }
 
         KeyAction.Spacer -> {}
@@ -797,7 +1176,7 @@ fun PersianZWNJSymbol(color: Color) {
 }
 
 /**
- * 按鍵放大氣泡（手機緊湊佈局開啟時顯示，平板全寬佈局自動關閉）。
+ * 按鍵放大氣泡（手機緊湊佈局開啟時顯示，平板全寬與九鍵佈局自動關閉）。
  */
 @Composable
 fun KeyCallout(
@@ -828,7 +1207,7 @@ fun KeyCallout(
 
 private fun variantOptionsFor(spec: KeySpec, model: KeyboardViewModel): List<String>? {
     if (spec.variants.isNotEmpty()) {
-        if (model.englishMode && (spec.id == "bottom.comma" || spec.id == "bottom.period")) return null
+        if (model.englishMode && (spec.id == "bottom.comma" || spec.id == "bottom.period" || spec.id == "dvorak.r1.comma")) return null
         return spec.variants
     }
     val act = spec.action

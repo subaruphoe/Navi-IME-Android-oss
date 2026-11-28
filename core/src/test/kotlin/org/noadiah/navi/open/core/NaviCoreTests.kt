@@ -15,6 +15,7 @@ class NaviCoreTests {
 
     companion object {
         lateinit var databaseFile: File
+        lateinit var t9DatabaseFile: File
 
         @JvmStatic
         @BeforeAll
@@ -28,10 +29,20 @@ class NaviCoreTests {
             }
             assertTrue(candidateFile.exists(), "navi.sqlite should exist at ${candidateFile.absolutePath}")
             databaseFile = candidateFile
+
+            val t9Url = NaviCoreTests::class.java.classLoader.getResource("navi_t9.sqlite")
+            val t9File = if (t9Url != null) {
+                File(t9Url.toURI())
+            } else {
+                val f1 = File("src/test/resources/navi_t9.sqlite")
+                if (f1.exists()) f1 else File("core/src/test/resources/navi_t9.sqlite")
+            }
+            assertTrue(t9File.exists(), "navi_t9.sqlite should exist at ${t9File.absolutePath}")
+            t9DatabaseFile = t9File
         }
 
         fun makeEngine(options: EngineOptions = EngineOptions()): NaviLexiconEngine =
-            NaviLexiconEngine(databaseFile, options)
+            NaviLexiconEngine(databaseFile, options, explicitT9DatabaseFile = t9DatabaseFile)
     }
 
     // =========================================================================

@@ -34,11 +34,18 @@ object Wugniu {
 
     val suzhouOeECodePoints: Set<Int> = suzhouOeECharacters.map { it.codePointAt(0) }.toSet()
 
+    /**
+     * 次濁清化入聲（陰入 7 調，如「了 lheq」「呢 nheq」「咧 lhiq」「喏 nhoq」）字集：
+     * 未開啟「聲調撳鈕」時允許以 `lh- / nh- / mh-` + 入聲韻尾精準打出，不混入一般陽入字。
+     */
+    val devoicedCheckedCharacters: Set<String> =
+        "了呢咧喏啦𧻙孽搚㩉翋菈㕇𣤊𠜖𤛊𦒆".toCodePointStrings().toSet()
+
     private val forcedInitials: List<Pair<String, String>> = listOf(
         "mh" to "m", "nh" to "n", "lh" to "l", "nk" to "ng", "kn" to "gn"
     )
 
-    /** 成音節鼻音的陰平寫法（輸入別名）：mh = 陰平 m（姆）、nh = 陰平 n（嗯）。 */
+    /** 成音節鼻音的陰平寫法（輸入別名，無論是否開啟聲調撳鈕皆接受）：mh = 陰平 m（姆）、nh = 陰平 n（嗯）。 */
     val yinpingNasalAliases: List<Pair<String, String>> = listOf("m" to "mh", "n" to "nh")
 
     private val tsiedoeRules: List<Pair<String, String>> = listOf(
@@ -47,7 +54,7 @@ object Wugniu {
 
     /** 吳語學堂完整聲母表（按長度降序）。 */
     val initialsLongestFirst: List<String> = listOf(
-        "tsh", "ph", "mh", "th", "nh", "nk", "lh", "ts", "ch", "gn", "sh", "zh", "kh", "gh", "ng",
+        "tsh", "ph", "mh", "th", "nh", "nk", "kn", "lh", "ts", "ch", "gn", "sh", "zh", "kh", "gh", "ng",
         "p", "b", "m", "f", "v", "t", "d", "n", "l", "s", "z", "c", "j", "k", "g", "h", "y", "w"
     )
 
@@ -57,7 +64,7 @@ object Wugniu {
         "b", "p", "m", "f", "v", "d", "t", "n", "l", "z", "c", "s", "j", "q", "x", "g", "k", "h", "y", "w"
     )
 
-    /** 吳語學堂單打聲母表（不含協會式 ny；不含陰化記號 nh/mh/lh/nk）。 */
+    /** 吳語學堂單打聲母表（不含協會式 ny；不含陰化記號 nh/mh/lh/nk/kn）。 */
     val standaloneInitials: List<String> = listOf(
         "tsh", "ts", "ch", "sh", "zh", "kh", "gh", "gn", "ng", "ph", "th",
         "p", "b", "m", "f", "v", "t", "d", "n", "l", "s", "z", "c", "j", "k", "g", "h", "y", "w"
@@ -68,9 +75,19 @@ object Wugniu {
         "p", "b", "m", "f", "v", "t", "d", "n", "l", "s", "z", "c", "j", "k", "g", "h", "y", "w"
     )
 
-    fun standaloneInitials(scheme: RomanizationScheme): List<String> = when (scheme) {
-        RomanizationScheme.WUGNIU -> standaloneInitials
-        RomanizationScheme.YAHWE -> yahweStandaloneInitials
+    private val yahweInitialsLongestFirst: List<String> = listOf(
+        "tsh", "mh", "nh", "lh", "ts", "ch", "sh", "zh", "kh", "gh", "ny", "ng", "ph", "th",
+        "p", "b", "m", "f", "v", "t", "d", "n", "l", "s", "z", "c", "j", "k", "g", "h", "y", "w"
+    )
+
+    fun standaloneInitials(
+        scheme: RomanizationScheme,
+        allowsSonorantDevoiced: Boolean = false
+    ): List<String> = when (scheme) {
+        RomanizationScheme.WUGNIU ->
+            if (allowsSonorantDevoiced) standaloneInitials + listOf("lh", "kn") else standaloneInitials
+        RomanizationScheme.YAHWE ->
+            if (allowsSonorantDevoiced) yahweStandaloneInitials + listOf("lh") else yahweStandaloneInitials
         RomanizationScheme.QIAN_NAIRONG -> qianInitialsLongestFirst
     }
 
@@ -93,12 +110,12 @@ object Wugniu {
         scheme: RomanizationScheme = RomanizationScheme.WUGNIU
     ): Pair<String, String> {
         val s = syllable.lowercase()
-        if (s == "m" || s == "n" || s == "ng" || s == "er" || s == "r") {
+        if (s == "m" || s == "n" || s == "ng" || s == "mh" || s == "nh" || s == "nk" || s == "er" || s == "r") {
             return "" to s
         }
         val table = when (scheme) {
             RomanizationScheme.WUGNIU -> initialsLongestFirst
-            RomanizationScheme.YAHWE -> yahweStandaloneInitials
+            RomanizationScheme.YAHWE -> yahweInitialsLongestFirst
             RomanizationScheme.QIAN_NAIRONG -> qianInitialsLongestFirst
         }
         if (scheme != RomanizationScheme.QIAN_NAIRONG && s.startsWith("tz") && s.length > 2) {
@@ -113,6 +130,167 @@ object Wugniu {
             }
         }
         return "" to s
+    }
+
+    /** 是否為自成音節鼻音陰平寫法（`mh`／`nh`；錢拼不適用）。 */
+    fun isStandaloneSonorantYinping(syllable: String, scheme: RomanizationScheme): Boolean {
+        if (scheme == RomanizationScheme.QIAN_NAIRONG) return false
+        val s = syllable.lowercase()
+        return s == "mh" || s == "nh"
+    }
+
+    /**
+     * 是否為非 `mh`／`nh` 自成音節以外的次濁清調拼法（如學堂 `mh- / nh- / lh- / kn- / nk-` 與 `nk`，協會 `mh- / nh- / lh-`）：
+     * 開啟「聲調撳鈕」（`toneKeyEnabled == true`）後一律不再接受此類清調打法，改由聲調撳鈕「´」指定。
+     */
+    fun isNonStandaloneSonorantDevoiced(syllable: String, scheme: RomanizationScheme): Boolean {
+        val s = syllable.lowercase()
+        if (s == "mh" || s == "nh") return false
+        return when (scheme) {
+            RomanizationScheme.WUGNIU ->
+                s == "nk" ||
+                    s.startsWith("mh") ||
+                    s.startsWith("nh") ||
+                    s.startsWith("lh") ||
+                    s.startsWith("kn") ||
+                    s.startsWith("nk")
+            RomanizationScheme.YAHWE ->
+                s.startsWith("mh") ||
+                    s.startsWith("nh") ||
+                    s.startsWith("lh")
+            RomanizationScheme.QIAN_NAIRONG -> false
+        }
+    }
+
+    /** 是否為帶入聲韻尾的次濁清化輸入（陰入 7 調，如 `lheq`／`lheh`、`nheq`、`mhaq`）。 */
+    fun isCheckedSonorantDevoicedInput(
+        syllable: String,
+        scheme: RomanizationScheme,
+        checkedToneCoda: CheckedToneCoda = CheckedToneCoda.FOLLOW_SCHEME
+    ): Boolean {
+        if (!isNonStandaloneSonorantDevoiced(syllable, scheme)) return false
+        val s = syllable.lowercase()
+        if (s == "nk" || s.length < 3) return false
+        val codaChar = checkedToneCoda.effective(scheme).codaLetter ?: return false
+        if (s.last() != codaChar) return false
+        val prev = s[s.length - 2]
+        return "aeiouy".indexOf(prev) >= 0
+    }
+
+    /** 判斷輸入音節是否本身即指定陰平 1 調（含自成音節 `mh`／`nh` 及舒聲次濁轉清 `mh- / nh- / lh- / kn- / nk-` 與 `nk`，排除入聲）。 */
+    fun isSonorantYinpingInput(
+        syllable: String,
+        scheme: RomanizationScheme,
+        checkedToneCoda: CheckedToneCoda = CheckedToneCoda.FOLLOW_SCHEME
+    ): Boolean {
+        if (isStandaloneSonorantYinping(syllable, scheme)) return true
+        if (!isNonStandaloneSonorantDevoiced(syllable, scheme)) return false
+        return !isCheckedSonorantDevoicedInput(syllable, scheme, checkedToneCoda)
+    }
+
+    /** 由當前方案下已套用口音合流、簡打與入聲韻尾的普通音節集合 `schemeForms`，推導對應的次濁清調輸入形式。 */
+    fun sonorantDevoicedForms(
+        schemeForms: Set<String>,
+        canonicalDbSyl: String,
+        scheme: RomanizationScheme,
+        includeNonStandalone: Boolean
+    ): Set<String> {
+        if (scheme == RomanizationScheme.QIAN_NAIRONG) return emptySet()
+        val out = LinkedHashSet<String>()
+        if (canonicalDbSyl == "m") {
+            out.add("mh")
+            return out
+        }
+        if (canonicalDbSyl == "n") {
+            out.add("nh")
+            return out
+        }
+        if (!includeNonStandalone) return out
+        if (canonicalDbSyl == "ng") {
+            if (scheme == RomanizationScheme.WUGNIU) {
+                out.add("nk")
+            }
+            return out
+        }
+        when (scheme) {
+            RomanizationScheme.WUGNIU -> {
+                when {
+                    canonicalDbSyl.startsWith("m") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("m") && !f.startsWith("mh") && f.length > 1) {
+                                out.add("mh" + f.substring(1))
+                            }
+                        }
+                    }
+                    canonicalDbSyl.startsWith("n") && !canonicalDbSyl.startsWith("ng") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("n") && !f.startsWith("ng") && !f.startsWith("nh") && !f.startsWith("nk") && f.length > 1) {
+                                out.add("nh" + f.substring(1))
+                            }
+                        }
+                    }
+                    canonicalDbSyl.startsWith("l") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("l") && !f.startsWith("lh") && f.length > 1) {
+                                out.add("lh" + f.substring(1))
+                            }
+                        }
+                    }
+                    canonicalDbSyl.startsWith("gn") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("gn") && f.length > 2) {
+                                out.add("kn" + f.substring(2))
+                            }
+                        }
+                    }
+                    canonicalDbSyl.startsWith("ng") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("ng") && f.length > 2) {
+                                out.add("nk" + f.substring(2))
+                            }
+                        }
+                    }
+                }
+            }
+            RomanizationScheme.YAHWE -> {
+                when {
+                    canonicalDbSyl.startsWith("m") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("m") && !f.startsWith("mh") && f.length > 1) {
+                                out.add("mh" + f.substring(1))
+                            }
+                        }
+                    }
+                    canonicalDbSyl.startsWith("n") && !canonicalDbSyl.startsWith("ng") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("n") && !f.startsWith("ng") && !f.startsWith("ny") && !f.startsWith("nh") && f.length > 1) {
+                                out.add("nh" + f.substring(1))
+                            }
+                        }
+                    }
+                    canonicalDbSyl.startsWith("l") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("l") && !f.startsWith("lh") && f.length > 1) {
+                                out.add("lh" + f.substring(1))
+                            }
+                        }
+                    }
+                    canonicalDbSyl.startsWith("gn") -> {
+                        for (f in schemeForms) {
+                            if (f.startsWith("nyi")) {
+                                val rest = f.substring(3)
+                                out.add("nhi$rest")
+                                if (rest.isEmpty() || rest == "e") {
+                                    out.add("nhii$rest")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RomanizationScheme.QIAN_NAIRONG -> {}
+        }
+        return out
     }
 
     fun isSharpSyllable(
@@ -136,8 +314,12 @@ object Wugniu {
         distinguishesTsiedoe: Boolean,
         accent: AccentOptions = AccentOptions.newStyle,
         affricateShorthand: Boolean = false,
-        scheme: RomanizationScheme = RomanizationScheme.WUGNIU
+        scheme: RomanizationScheme = RomanizationScheme.WUGNIU,
+        toneKeyEnabled: Boolean = false
     ): Boolean {
+        if (toneKeyEnabled && isNonStandaloneSonorantDevoiced(syllable, scheme)) {
+            return true
+        }
         if (!distinguishesTsiedoe && isSharpSyllable(syllable, scheme)) {
             val shorthandZi = affricateShorthand && scheme != RomanizationScheme.QIAN_NAIRONG &&
                 syllable.lowercase().startsWith("zi")
@@ -714,7 +896,8 @@ object Wugniu {
         scheme: RomanizationScheme = RomanizationScheme.WUGNIU,
         checkedToneCoda: CheckedToneCoda = CheckedToneCoda.FOLLOW_SCHEME,
         nasalMedialShorthand: Boolean = true,
-        palatalNasalShorthand: Boolean = false
+        palatalNasalShorthand: Boolean = false,
+        allowsSonorantDevoiced: Boolean = false
     ): Set<String> {
         val rawBase = fromYahwe(indexSyllable(entrySyllable))
         val baseSyl = if (distinguishesTsiedoe) rawBase else toRoundedSyllable(rawBase)
@@ -910,14 +1093,6 @@ object Wugniu {
             isDisallowedSyllable(it, distinguishesTsiedoe = distinguishesTsiedoe, accent = accent, scheme = RomanizationScheme.WUGNIU)
         }.toMutableSet()
 
-        if (scheme != RomanizationScheme.QIAN_NAIRONG) {
-            for ((plain, yin) in yinpingNasalAliases) {
-                if (forms.contains(plain)) {
-                    forms.add(yin)
-                }
-            }
-        }
-
         val usePalatalNasal = scheme != RomanizationScheme.QIAN_NAIRONG && palatalNasalShorthand
         val useNasalMedial = nasalMedialShorthand && !usePalatalNasal
         val schemeForms: Set<String> = when (scheme) {
@@ -1002,12 +1177,21 @@ object Wugniu {
             }
         }
 
-        if (checkedToneCoda.effective(scheme) == scheme.defaultCheckedToneCoda) {
-            return schemeForms
+        val codaAdjusted: Set<String> = if (checkedToneCoda.effective(scheme) == scheme.defaultCheckedToneCoda) {
+            schemeForms
+        } else {
+            schemeForms.mapTo(mutableSetOf()) {
+                applyCheckedToneCoda(it, coda = checkedToneCoda, scheme = scheme)
+            }
         }
-        return schemeForms.mapTo(mutableSetOf()) {
-            applyCheckedToneCoda(it, coda = checkedToneCoda, scheme = scheme)
-        }
+
+        val devoiced = sonorantDevoicedForms(
+            schemeForms = codaAdjusted,
+            canonicalDbSyl = rawBase,
+            scheme = scheme,
+            includeNonStandalone = allowsSonorantDevoiced
+        )
+        return codaAdjusted + devoiced
     }
 
     /** 擦音簡打（學堂／協會）：`tsh` → `ts`、`ts` → `tz`、團音 `zhi-` → `zi-`。 */
@@ -1020,6 +1204,92 @@ object Wugniu {
                 else -> f
             }
         }
+
+    // MARK: - T9 九鍵編碼與打包
+
+    /** 將單個英文字母映射為九鍵數字字符（`a-c → 2 ... w-z → 9`）。 */
+    fun toT9Digit(ch: Char): Char? {
+        val code = ch.code
+        val lower = if (code in 65..90) code + 32 else code
+        return when (lower) {
+            in 97..99 -> '2'   // a b c
+            in 100..102 -> '3' // d e f
+            in 103..105 -> '4' // g h i
+            in 106..108 -> '5' // j k l
+            in 109..111 -> '6' // m n o
+            in 112..115 -> '7' // p q r s
+            in 116..118 -> '8' // t u v
+            in 119..122 -> '9' // w x y z
+            else -> null
+        }
+    }
+
+    /** 將拼音字串轉換為對應九鍵數字串（忽略空白與非字母符號）。 */
+    fun toT9Digits(s: String): String {
+        val out = StringBuilder(s.length)
+        for (ch in s) {
+            val d = toT9Digit(ch)
+            if (d != null) out.append(d)
+        }
+        return out.toString()
+    }
+
+    /** 返回九鍵數字鍵（`'2'..'9'`）對應的小寫字母陣列（按鍵面順序）。 */
+    fun t9Letters(digit: Char): List<String> = when (digit) {
+        '2' -> listOf("a", "b", "c")
+        '3' -> listOf("d", "e", "f")
+        '4' -> listOf("g", "h", "i")
+        '5' -> listOf("j", "k", "l")
+        '6' -> listOf("m", "n", "o")
+        '7' -> listOf("p", "q", "r", "s")
+        '8' -> listOf("t", "u", "v")
+        '9' -> listOf("w", "x", "y", "z")
+        else -> emptyList()
+    }
+
+    /**
+     * 將 `'2'..'9'` 組成的九鍵數字串無損編碼為正 64-bit 整數（與 `Tools/lexicon/build_navi_t9.py` 的 `pack_t9_int64` 嚴格位級對齊）：
+     * - 長度 `1..19`：`(length << (3 * length)) | oct_digits`（最高佔 61 bits，固定長度下保持字典序連續區間）；
+     * - 長度 `>= 20`：置 bit 61 並使用 61-bit FNV-1a 雜湊。
+     */
+    fun packT9Key(digits: String): Long {
+        val utf8 = digits.encodeToByteArray()
+        val n = utf8.size
+        if (n <= 0) return 0L
+        if (n <= 19) {
+            var value = n.toLong()
+            for (b in utf8) {
+                val ub = b.toInt() and 0xFF
+                if (ub !in 50..57) return 0L
+                value = (value shl 3) or (ub - 50).toLong()
+            }
+            return value
+        }
+        var h: ULong = 14_695_981_039_346_656_037uL
+        for (b in utf8) {
+            val ub = (b.toInt() and 0xFF).toULong()
+            h = h xor ub
+            h = (h * 1_099_511_628_211uL) and 0x1FFF_FFFF_FFFF_FFFFuL
+        }
+        return ((1uL shl 61) or h).toLong()
+    }
+
+    /** 計算指定九鍵數字前綴在固定總長度 `totalLength`（`prefix.length < totalLength <= 19`）下的閉區間 `[lo, hi]`。 */
+    fun packT9PrefixRange(prefix: String, totalLength: Int): Pair<Long, Long>? {
+        val utf8 = prefix.encodeToByteArray()
+        val pLen = utf8.size
+        if (pLen <= 0 || totalLength <= pLen || totalLength > 19) return null
+        var base = totalLength.toLong()
+        for (b in utf8) {
+            val ub = b.toInt() and 0xFF
+            if (ub !in 50..57) return null
+            base = (base shl 3) or (ub - 50).toLong()
+        }
+        val shift = (totalLength - pLen) * 3
+        val lo = base shl shift
+        val hi = lo or ((1L shl shift) - 1L)
+        return lo to hi
+    }
 }
 
 /**
@@ -1034,10 +1304,12 @@ object KeyboardNeighborMap {
 
     val qwerty: List<List<Neighbor>> = buildTable(LetterLayout.QWERTY)
     val dvorak: List<List<Neighbor>> = buildTable(LetterLayout.DVORAK)
+    val empty: List<List<Neighbor>> = List(26) { emptyList() }
 
     fun table(layout: LetterLayout): List<List<Neighbor>> = when (layout) {
         LetterLayout.QWERTY -> qwerty
         LetterLayout.DVORAK -> dvorak
+        LetterLayout.T9 -> empty
     }
 
     private fun buildTable(layout: LetterLayout): List<List<Neighbor>> {
@@ -1051,7 +1323,7 @@ object KeyboardNeighborMap {
             }
         }
         when (layout) {
-            LetterLayout.QWERTY -> {
+            LetterLayout.QWERTY, LetterLayout.T9 -> {
                 put("qwertyuiop", xOffset = 0.5, y = 0.5)
                 put("asdfghjkl", xOffset = 1.0, y = 1.5)
                 put("zxcvbnm", xOffset = 2.0, y = 2.5)
@@ -1537,13 +1809,18 @@ class Syllabifier(
 
     companion object {
         private val singleCharBareSyllables: Set<String> = setOf("a", "e", "i", "o", "u", "y", "m", "n", "r")
-        private val yinpingNasalAliasSyllables: Set<String> =
-            Wugniu.yinpingNasalAliases.map { it.second }.toSet()
+        private val yinpingNasalAliasSyllables: Set<String> = setOf("mh", "nh", "nk")
 
         fun charIndex(c: Char): Int = if (c in 'a'..'z') c.code - 97 else -1
 
         private fun stepCost(syl: String, totalLength: Int): Int {
             if (yinpingNasalAliasSyllables.contains(syl)) return 40
+            if (syl.length >= 3 &&
+                (syl.startsWith("mh") || syl.startsWith("nh") || syl.startsWith("lh") ||
+                    syl.startsWith("kn") || syl.startsWith("nk"))
+            ) {
+                return 12
+            }
             return if (totalLength > 1 && singleCharBareSyllables.contains(syl)) 11 else 10
         }
 

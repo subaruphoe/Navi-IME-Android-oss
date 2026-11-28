@@ -37,6 +37,7 @@ object PhoneticReference {
         PhoneticReferenceEntry("n", "n", "n", "纳努", traditional = "納努"),
         PhoneticReferenceEntry("ny", "gn", "nh", "尼女"),
         PhoneticReferenceEntry("l", "l", "lh", "勒路"),
+        PhoneticReferenceEntry("lh", "lh", "", "了拉"),
         PhoneticReferenceEntry("ts", "ts", "z", "煮增质", traditional = "煮增質"),
         PhoneticReferenceEntry("tsh", "tsh", "c", "处仓出", traditional = "處倉出"),
         PhoneticReferenceEntry("s", "s", "s", "书三", traditional = "書三"),
@@ -95,7 +96,7 @@ object PhoneticReference {
         PhoneticReferenceEntry("uaeh", "uaeq", "uak", "刮"),
         PhoneticReferenceEntry("iaeh", "iaeq", "iak", "甲"),
         PhoneticReferenceEntry("ah", "aq", "ak", "格"),
-        PhoneticReferenceEntry("uah", "uaq", "uak", "猾"),
+        PhoneticReferenceEntry("uah", "uaq", "uak", "呱"),
         PhoneticReferenceEntry("iah", "iaq", "iak", "脚", traditional = "腳"),
         PhoneticReferenceEntry("eh", "eq", "ek", "黑"),
         PhoneticReferenceEntry("ueh", "ueq", "uek", "阔", traditional = "闊"),
@@ -105,7 +106,9 @@ object PhoneticReference {
         PhoneticReferenceEntry("ioh", "ioq", "iok", "局"),
         PhoneticReferenceEntry("r", "er", "er", "而"),
         PhoneticReferenceEntry("m", "m", "m", "无", traditional = "無"),
+        PhoneticReferenceEntry("mh", "mh", "", "姆"),
         PhoneticReferenceEntry("n", "n", "n", "尔", traditional = "爾"),
+        PhoneticReferenceEntry("nh", "nh", "", "嗯"),
         PhoneticReferenceEntry("ng", "ng", "ng", "五")
     )
 
@@ -120,6 +123,7 @@ object PhoneticReference {
 
         return consonants.mapNotNull { entry ->
             when {
+                entry.wugniu == "lh" && scheme == RomanizationScheme.QIAN_NAIRONG -> null
                 entry.wugniu == "zh" && hidesZh -> null
                 entry.wugniu == "ts" && usesShorthand ->
                     PhoneticReferenceEntry("tz", "tz", entry.qian, entry.simplified, traditional = entry.traditional)
@@ -151,6 +155,7 @@ object PhoneticReference {
                 "eq" -> !accent.mergesAhEh
                 "ueq" -> !accent.mergesAhEh && !accent.mergesUeqOq
                 "iuq" -> !accent.mergesIuhIoh
+                "mh", "nh" -> scheme != RomanizationScheme.QIAN_NAIRONG
                 else -> true
             }
         }

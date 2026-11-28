@@ -18,6 +18,8 @@ import org.noadiah.navi.open.core.Candidate
 import org.noadiah.navi.open.core.ClipboardHistoryStore
 import org.noadiah.navi.open.core.ClipboardItem
 import org.noadiah.navi.open.core.EngineOptions
+import org.noadiah.navi.open.core.FlickCrossSpec
+import org.noadiah.navi.open.core.FlickDirection
 import org.noadiah.navi.open.core.HapticIntensity
 import org.noadiah.navi.open.core.InputSession
 import org.noadiah.navi.open.core.KaomojiCatalog
@@ -41,6 +43,8 @@ import org.noadiah.navi.open.core.ReturnKeyKind
 import org.noadiah.navi.open.core.ReverseLookupBlock
 import org.noadiah.navi.open.core.ScriptOutput
 import org.noadiah.navi.open.core.ShiftState
+import org.noadiah.navi.open.core.SyllableOption
+import org.noadiah.navi.open.core.T9FlickPopupState
 import org.noadiah.navi.open.core.ToolbarPanel
 import org.noadiah.navi.open.data.SharedPreferencesKeyValueStore
 import java.util.Currency
@@ -194,7 +198,7 @@ class AndroidHapticKeyFeedback(context: Context) : KeyFeedback {
 
     private fun enqueueSystemKeyClick(action: KeyAction) {
         val effectType = when (action) {
-            is KeyAction.CharacterKey -> AudioManager.FX_KEYPRESS_STANDARD
+            is KeyAction.CharacterKey, is KeyAction.T9Key -> AudioManager.FX_KEYPRESS_STANDARD
             KeyAction.Delete -> AudioManager.FX_KEYPRESS_DELETE
             KeyAction.Space -> AudioManager.FX_KEYPRESS_SPACEBAR
             KeyAction.ReturnKey -> AudioManager.FX_KEYPRESS_RETURN
@@ -432,6 +436,65 @@ class KeyboardViewModel(
         get() {
             stateTick
             return controller.enhancedTypoCorrection
+        }
+
+    val effectiveEnhancedTypoCorrection: Boolean
+        get() {
+            stateTick
+            return controller.effectiveEnhancedTypoCorrection
+        }
+
+    val usesT9Grid: Boolean
+        get() {
+            stateTick
+            return controller.usesT9Grid
+        }
+
+    fun preferredHeight(baseDimensions: NaviKeyboardDimensions): Double {
+        stateTick
+        return controller.preferredHeight(baseDimensions)
+    }
+
+    val showsT9SyllableBar: Boolean
+        get() {
+            stateTick
+            return controller.showsT9SyllableBar
+        }
+
+    val isForcingNewlineReturn: Boolean
+        get() {
+            stateTick
+            return controller.isForcingNewlineReturn
+        }
+
+    val t9FlickPopup: T9FlickPopupState?
+        get() {
+            stateTick
+            return controller.t9FlickPopup
+        }
+
+    val syllableOptions: List<SyllableOption>
+        get() {
+            stateTick
+            return controller.session.syllableOptions
+        }
+
+    val hasSyllableOptions: Boolean
+        get() {
+            stateTick
+            return controller.session.hasSyllableOptions
+        }
+
+    val isSelectingSyllable: Boolean
+        get() {
+            stateTick
+            return controller.session.isSelectingSyllable
+        }
+
+    val highlightedSyllableIndex: Int
+        get() {
+            stateTick
+            return controller.session.highlightedSyllableIndex
         }
 
     var variantMenu by mutableStateOf<VariantMenuState?>(null)
@@ -819,6 +882,78 @@ class KeyboardViewModel(
         stateTick += 1
     }
 
+    fun beginSpacePress(timeMs: Long = System.currentTimeMillis()): Boolean {
+        val committed = controller.beginSpacePress(timeMs)
+        stateTick += 1
+        return committed
+    }
+
+    fun activateTrackpadMode() {
+        controller.activateTrackpadMode()
+        stateTick += 1
+    }
+
+    fun endSpacePress() {
+        controller.endSpacePress()
+        stateTick += 1
+    }
+
+    fun cancelSpacePress() {
+        controller.cancelSpacePress()
+        stateTick += 1
+    }
+
+    fun beginFlickCrossKeyPress(
+        spec: FlickCrossSpec,
+        primaryAction: KeyAction,
+        row: Int,
+        col: Int,
+        visualMinX: Double,
+        visualWidth: Double,
+        timeMs: Long = System.currentTimeMillis()
+    ) {
+        controller.beginFlickCrossKeyPress(
+            spec = spec,
+            primaryAction = primaryAction,
+            row = row,
+            col = col,
+            visualMinX = visualMinX,
+            visualWidth = visualWidth,
+            timeMs = timeMs
+        )
+        stateTick += 1
+    }
+
+    fun showFlickCrossGuide() {
+        controller.showFlickCrossGuide()
+        stateTick += 1
+    }
+
+    fun updateFlickCrossDirection(direction: FlickDirection, isLongPressed: Boolean) {
+        controller.updateFlickCrossDirection(direction, isLongPressed)
+        stateTick += 1
+    }
+
+    fun endFlickCrossKeyPress() {
+        controller.endFlickCrossKeyPress()
+        stateTick += 1
+    }
+
+    fun cancelFlickCrossKeyPress() {
+        controller.cancelFlickCrossKeyPress()
+        stateTick += 1
+    }
+
+    fun selectSyllableOption(option: SyllableOption) {
+        controller.selectSyllableOption(option)
+        stateTick += 1
+    }
+
+    fun closeEmojiKeyboard() {
+        controller.closeEmojiKeyboard()
+        stateTick += 1
+    }
+
     fun performRepeatDelete(): Boolean {
         val deleted = controller.performRepeatDelete()
         stateTick += 1
@@ -928,7 +1063,7 @@ class KeyboardViewModel(
             opts.preferredVariants = loadedOptions.preferredVariants
             opts.enabledDomains = loadedOptions.enabledDomains
             opts.letterLayout = loadedOptions.letterLayout
-            opts.enhancedTypoCorrection = loadedOptions.enhancedTypoCorrection
+            opts.enhancedTypoCorrection = loadedOptions.usesEnhancedTypoCorrection
             opts.toneKeyEnabled = loadedOptions.toneKeyEnabled
             opts.strictToneInput = loadedOptions.strictToneInput
             opts.isMandarinReverseLookup = preserveReverse

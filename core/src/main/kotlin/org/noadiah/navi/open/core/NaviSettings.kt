@@ -326,13 +326,13 @@ enum class LexiconDomain(val rawValue: String) {
 
     val estimatedEntryCount: Int
         get() = when (this) {
-            MEDICINE -> 4_392
-            RELIGION -> 2_618
-            NAMES -> 5_133
-            COMPUTING -> 5_083
-            SCIENCE_TECH -> 1_457
-            BUSINESS -> 4_527
-            LAW -> 5_897
+            MEDICINE -> 4_394
+            RELIGION -> 2_615
+            NAMES -> 5_130
+            COMPUTING -> 5_084
+            SCIENCE_TECH -> 1_456
+            BUSINESS -> 4_526
+            LAW -> 5_899
         }
 
     val estimatedBytes: Int

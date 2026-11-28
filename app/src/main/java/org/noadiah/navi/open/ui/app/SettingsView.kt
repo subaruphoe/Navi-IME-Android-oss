@@ -385,6 +385,7 @@ private fun MainSettingsPage(
     val inputFooterText = buildList {
         if (toneKeyEnabled) {
             add(t("儂好撳「´」來指定陰平調个字。"))
+            add(t("開啓聲調撳鈕之後，弗好再用 mh- / nh- / lh- 打次濁轉清个字，假使要指定，儂需要撳聲調撳鈕"))
         }
         if (enhancedTypoCorrection) {
             add(t("增強糾錯開啓个辰光會得動態調整鍵盤響應。"))
@@ -2651,6 +2652,17 @@ private fun AboutInfoPage(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
+                Text(
+                    text = t("箇隻 app 獻畀阿拉姆媽，\n讓我張嘴巴講上海閑話个人。\n\n感謝：\n吳語學堂\n吳語協會\n錢乃榮先生\n吳飛得 Federico Demarco\n交關別他貢獻詞表、權重咾啥个人\n\n還有在許箇𡍲个儂\n交所有歡喜上海閑話个人\n\nTikkun Olam \u2721\uFE0E"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 22.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp)
+                )
+
                 SettingsSection {
                     SettingsValueRow(
                         title = t("版本"),
@@ -2739,16 +2751,7 @@ private fun AboutInfoPage(
                     }
                 }
 
-                Text(
-                    text = t("箇隻 app 獻畀阿拉姆媽，\n讓我張嘴巴講上海閑話个人。\n\n感謝：\n吳語學堂\n吳語協會\n錢乃榮先生\n吳飛得 Federico Demarco\n交關別他貢獻詞表、權重咾啥个人\n\n還有在許箇𡍲个儂\n交所有歡喜上海閑話个人\n\nTikkun Olam \u2721\uFE0E"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 22.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp, bottom = 24.dp)
-                )
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }

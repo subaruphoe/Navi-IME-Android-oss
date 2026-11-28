@@ -77,6 +77,41 @@ data class Candidate(
         result = 31 * result + id.hashCode()
         return result
     }
+
+    /** 此候選是否為 Emoji 符號。 */
+    val isEmoji: Boolean
+        get() {
+            if (text.isEmpty()) return false
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                if (isEmojiCodePoint(cp)) return true
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+    companion object {
+        private fun isEmojiCodePoint(cp: Int): Boolean {
+            return cp in 0x1F000..0x1FAFF ||
+                cp in 0x2600..0x27BF ||
+                cp in 0x2300..0x23FF ||
+                cp in 0x2B00..0x2BFF ||
+                cp == 0x20E3 ||
+                cp == 0x3030 ||
+                cp == 0x303D ||
+                cp == 0x3297 ||
+                cp == 0x3299 ||
+                cp == 0x00A9 ||
+                cp == 0x00AE ||
+                cp == 0x203C ||
+                cp == 0x2049 ||
+                cp == 0x2122 ||
+                cp == 0x2139 ||
+                cp in 0x2194..0x21AA ||
+                cp in 0x25AA..0x25FE
+        }
+    }
 }
 
 /** 單次按鍵的連續觸點鄰鍵樣本（值類型）：記錄觸點附近的至多 2 個鄰鍵及其對數似然空間罰分。 */
@@ -87,10 +122,22 @@ data class KeyTouchSample(
     val penalty2: Short = 2200
 )
 
-/** 一次查詢的結果：候選列 + 依詞庫消歧後的預編輯拼音。 */
+/** 九鍵組字時頂部橫向「選讀音列」的可選拼音或單字母項（如 `mi`、`ni`、`m`、`n`、`o`）。 */
+data class SyllableOption(
+    /** 顯示並於點選後鎖定寫入組字串的讀音或單字母。 */
+    val text: String,
+    /** 點選鎖定時從當前未鎖定數字段起點消耗的數字字元數。 */
+    val consumedCount: Int
+) {
+    val id: String get() = "$text|$consumedCount"
+}
+
+/** 一次查詢的結果：候選列 + 依詞庫消歧後的預編輯拼音 + 九鍵可選讀音列。 */
 data class LookupResult(
     val candidates: List<Candidate> = emptyList(),
-    val preedit: String? = null
+    val preedit: String? = null,
+    /** 九鍵組字時當前首段未鎖定數字對應的可選讀音列表（26 鍵模式下為空）。 */
+    val syllableOptions: List<SyllableOption> = emptyList()
 )
 
 /** 輸入引擎：把原始拼音字串轉為候選詞。 */
@@ -122,6 +169,14 @@ interface InputEngine {
         return lookupCandidates(input, limit, alts)
     }
 
+    /** 只查候選（帶連續觸點鄰鍵樣本與當前組字已選前綴上下文）。 */
+    fun lookupCandidatesTouchSamples(
+        input: String,
+        limit: Int,
+        touchSamples: Map<Int, KeyTouchSample>,
+        composingContext: String?
+    ): LookupResult = lookupCandidatesTouchSamples(input, limit, touchSamples)
+
     /** 查詢或計算指定文字對應的上海話讀音標註（詞庫優先，多音以 ` / ` 分隔；未知整詞按子詞／單字計算合成）。 */
     fun wuReadingAnnotation(text: String): String = ""
 
@@ -140,8 +195,10 @@ interface InputEngine {
     fun recordCommittedTurn(segments: List<Candidate>, composed: Candidate?, previousContext: String? = null) {
         var rolling = previousContext
         for (seg in segments) {
-            recordSelection(seg.matchedInput, seg, rolling)
-            rolling = seg.traditionalText
+            if (!seg.isEmoji) {
+                recordSelection(seg.matchedInput, seg, rolling)
+                rolling = seg.traditionalText
+            }
         }
         if (composed != null) {
             recordSelection(composed.matchedInput, composed, previousContext)
