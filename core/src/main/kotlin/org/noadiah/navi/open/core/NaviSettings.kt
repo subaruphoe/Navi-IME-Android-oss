@@ -286,7 +286,7 @@ enum class CheckedToneCoda(val rawValue: String) {
     }
 }
 
-/** 專業領域下載型拓展詞庫包（藥品、宗教、人名、電腦、科技、商業、法律）。 */
+/** 專業領域下載型拓展詞庫包（藥品、宗教、人名、電腦、科技、商業、法律、語言學、網絡熱詞）。 */
 enum class LexiconDomain(val rawValue: String) {
     MEDICINE("medicine"),
     RELIGION("religion"),
@@ -294,7 +294,9 @@ enum class LexiconDomain(val rawValue: String) {
     COMPUTING("computing"),
     SCIENCE_TECH("science_tech"),
     BUSINESS("business"),
-    LAW("law");
+    LAW("law"),
+    LINGUISTICS("linguistics"),
+    SLANG("slang");
 
     val id: String get() = rawValue
 
@@ -307,6 +309,8 @@ enum class LexiconDomain(val rawValue: String) {
             SCIENCE_TECH -> "科技"
             BUSINESS -> "商業"
             LAW -> "法律"
+            LINGUISTICS -> "語言學"
+            SLANG -> "網絡熱詞"
         }
 
     fun title(script: ScriptOutput): String = NaviI18n.text(title, script)
@@ -320,30 +324,36 @@ enum class LexiconDomain(val rawValue: String) {
             SCIENCE_TECH -> "人工智能、半導體、航太、理化生醫搭現代工程"
             BUSINESS -> "金融、財經、貿易、會計、投資搭企業管理"
             LAW -> "民商法、刑法、打官司、法條術語搭司法實務"
+            LINGUISTICS -> "語音、音系、漢語音韻、方言調查搭句法語義術語"
+            SLANG -> "網路流行語、衝浪熱梗、職場黑話搭二次元詞彙"
         }
 
     fun subtitle(script: ScriptOutput): String = NaviI18n.text(subtitle, script)
 
     val estimatedEntryCount: Int
         get() = when (this) {
-            MEDICINE -> 4_394
-            RELIGION -> 2_615
-            NAMES -> 5_130
-            COMPUTING -> 5_084
-            SCIENCE_TECH -> 1_456
-            BUSINESS -> 4_526
-            LAW -> 5_899
+            MEDICINE -> 4_423
+            RELIGION -> 2_614
+            NAMES -> 5_131
+            COMPUTING -> 5_210
+            SCIENCE_TECH -> 1_484
+            BUSINESS -> 4_529
+            LAW -> 5_900
+            LINGUISTICS -> 1_444
+            SLANG -> 695
         }
 
     val estimatedBytes: Int
         get() = when (this) {
-            MEDICINE -> 700_803
-            RELIGION -> 410_554
-            NAMES -> 759_675
-            COMPUTING -> 861_029
-            SCIENCE_TECH -> 254_081
-            BUSINESS -> 717_071
-            LAW -> 1_088_941
+            MEDICINE -> 706_059
+            RELIGION -> 409_809
+            NAMES -> 759_252
+            COMPUTING -> 883_577
+            SCIENCE_TECH -> 258_833
+            BUSINESS -> 717_326
+            LAW -> 1_089_396
+            LINGUISTICS -> 221_939
+            SLANG -> 103_620
         }
 
     val settingsKey: String get() = KEY_PREFIX + rawValue

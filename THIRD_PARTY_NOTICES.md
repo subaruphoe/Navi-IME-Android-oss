@@ -4,7 +4,7 @@ Navi IME incorporates and builds upon lexical datasets, phonetic schemas, open-s
 
 ## Architecture & Licensing Boundary
 
-- **Input Engine & Application Source Code** (Kotlin/JVM `:core` and Jetpack Compose `:app`): Copyright © 2026 Noadiah. In the Open Source Edition, the engine and UI source code are licensed under the **Apache License, Version 2.0** (`Apache-2.0`), along with AndroidX / Jetpack Compose / Kotlin standard libraries (`Apache-2.0`).
+- **Input Engine & Application Source Code** (Swift on iOS/macOS, Kotlin/Compose on Android): Copyright © 2026 Noadiah. In the Open Source Edition, the engine and UI source code are licensed under the **Apache License, Version 2.0** (`Apache-2.0`).
 - **Lexicon Data & Dictionary Pipeline** (`Data/` and compiled read-only `navi.sqlite`): Loaded dynamically as an independent read-only SQLite database at runtime (mere aggregation of lexical data). Each upstream dictionary and corpus retains its respective license as documented below.
 
 ---
@@ -72,7 +72,13 @@ Navi IME incorporates and builds upon lexical datasets, phonetic schemas, open-s
 - **Website**: http://thuocl.thunlp.org/
 - **Authors**: 清華大學自然語言處理與社會人文計算實驗室 (THUNLP — Tsinghua University Natural Language Processing and Computational Social Science Lab).
 - **Citation**: Han, S., Zhang, Y., Ma, Y., Tu, C., Guo, Z., Liu, Z., & Sun, M. (2016). *THUOCL: Tsinghua Open Chinese Lexicon*.
-- **Usage in Navi IME**: Optional downloadable domain vocabulary packs (`Data/domains/*.tsv`: IT/computing, business, law, medicine, historical/public figures, and religion).
+- **Usage in Navi IME**: Optional downloadable domain vocabulary packs (`Data/domains/*.tsv`: IT/computing, business, law, medicine, science & technology, historical/public figures, and religion).
+
+### 2.4 Rime Ice 霧凇拼音 (`iDvel/rime-ice`) & Wiktionary 維基詞典
+- **Repositories & Sources**:
+  - https://github.com/iDvel/rime-ice (**GPL-3.0**) — Author: iDvel and contributors
+  - https://en.wiktionary.org/ (**CC BY-SA 4.0**) — Wikimedia Foundation and Wiktionary contributors
+- **Usage in Navi IME**: Reference word lists for common Chinese four-character idioms (`Data/extra/idioms.tsv`), internet slang (`Data/domains/slang.tsv`), linguistics terminology (`Data/domains/linguistics.tsv`), and Wu Chinese alternative character spellings (`Data/extra/lexical_variants.tsv`), phonologically mapped and verified against Shanghainese readings.
 
 ---
 
@@ -86,12 +92,12 @@ Navi IME incorporates and builds upon lexical datasets, phonetic schemas, open-s
 
 ---
 
-## 4. Bundled CJK Extension Font Subset (`navi_cjk_ext.ttf`)
+## 4. Bundled CJK Extension Font Subset (Android Only)
 
 - **File**: `app/src/main/res/font/navi_cjk_ext.ttf` (1,568-glyph CJK Unified Ideographs Extension B+ subset for rare Wu Chinese characters such as `𡍲`, `𠲎`, `𣿂`)
 - **Upstream Project**: **Plangothic (遍黑體)** — https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic-Project
 - **Copyright**: Copyright (c) 2024 by Fitzgerald P. Köeingsegg.
-- **License**: **SIL Open Font License, Version 1.1 (`OFL-1.1`)** (also bundled inside the APK at `assets/OFL.txt`).
+- **License**: **SIL Open Font License, Version 1.1 (`OFL-1.1`)** (full license text included in `app/src/main/assets/OFL.txt` on Android and reproduced below).
 
 ```text
 Copyright (c) 2024 by Fitzgerald P. Köeingsegg.

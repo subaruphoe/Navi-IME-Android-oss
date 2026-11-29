@@ -220,7 +220,7 @@ class DomainPackManager(
     }
 
     companion object {
-        const val CURRENT_PACK_VERSION = 2
+        const val CURRENT_PACK_VERSION = 3
         const val currentPackVersion = CURRENT_PACK_VERSION
         const val DEFAULT_REMOTE_BASE_URL = "https://kasan.noadiah.com/packs"
         const val defaultRemoteBaseURL = DEFAULT_REMOTE_BASE_URL

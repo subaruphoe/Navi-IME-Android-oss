@@ -318,6 +318,13 @@ class NaviLexiconEngine(
         val usedTouchSample: Boolean
     )
 
+    private data class ResolvedTokenSegmentations(
+        val primary: List<Syllabifier.Token>,
+        val equalCountAlternatives: List<List<Syllabifier.Token>> = emptyList(),
+        val antiGluedAlternatives: List<List<Syllabifier.Token>> = emptyList(),
+        val displacedBaseTokens: List<Syllabifier.Token>? = null
+    )
+
     private data class RawReadingCandidate(
         val canonicalText: String,
         val reading: String,
@@ -424,7 +431,7 @@ class NaviLexiconEngine(
     internal val t9WordCache = CostBoundedCache<List<Entry>>(budget = 10_000)
     internal val t9MandarinCache = CostBoundedCache<List<MandarinPart>>(budget = 6_000)
     private val mandarinWordCache = CostBoundedCache<List<MandarinPart>>(budget = 4_000)
-    private val tokenChoiceCache = HashMap<String, List<Syllabifier.Token>>()
+    private val tokenChoiceCache = HashMap<String, ResolvedTokenSegmentations>()
     internal val sentencePathsCache = CostBoundedCache<List<SentencePath>>(budget = 8_000)
     private val knownWordCache = HashMap<String, Boolean>()
     private val glossCache = HashMap<String, String?>()
@@ -615,9 +622,10 @@ class NaviLexiconEngine(
             val text = row.string(0)
             val reading = row.string(1)
             val tag = row.string(2)
+            fwTagMap["$text|$reading"] = tag
+            if (!isGrammaticalFunctionTag(tag)) return@query
             fwTexts.add(text)
             fwReadings.getOrPut(text) { HashSet() }.add(reading)
-            fwTagMap["$text|$reading"] = tag
             if (tag == "{laon_loc}" || tag == "{laon shian}") {
                 val chars = text.toCodePointStrings()
                 val syls = reading.split(" ").filter { it.isNotEmpty() }
@@ -1150,9 +1158,8 @@ class NaviLexiconEngine(
                 matchesT9MemoryInput(input, candidate.reading, trad)
         } else {
             val parsed = ParsedInput(input)
-            val toks = disambiguatedTokens(parsed)
-            matchesTokens(toks, canonical, trad) ||
-                matchesTokens(toks, candidate.reading, trad)
+            matchesAnyExactSegmentation(parsed, canonical, trad) ||
+                matchesAnyExactSegmentation(parsed, candidate.reading, trad)
         }
         if (!isLiteralMatch) return null
         if (containsFunctionWordMorphemeLocked(trad, canonical)) return null
@@ -1366,8 +1373,11 @@ class NaviLexiconEngine(
     private fun selectionPreferenceTargetLocked(text: String, reading: String, explicitTag: String?): String? {
         val resolvedTag = explicitTag ?: fwTagByTextAndReading["$text|$reading"]
         if (resolvedTag != null) {
+            if (isLexicalVariantTag(resolvedTag)) return "text:$text"
             if (!isPreferredOrthographicForm(resolvedTag, text, reading, _options)) return null
-            if (resolvedTag == "{gheq}") return "text:$text"
+            if (resolvedTag == "{gheq}" || resolvedTag == "{leq}" || resolvedTag == "{fen}" || resolvedTag == "{tse}" || resolvedTag == "{ku}") {
+                return "text:$text"
+            }
             if (resolvedTag == "{fw_phrase}") return null
             if (resolvedTag == "{laon_loc}") {
                 val normalized = text
@@ -1403,10 +1413,9 @@ class NaviLexiconEngine(
                 (candidate.reading.isNotEmpty() && matchesT9MemoryInput(input, candidate.reading, trad))
         } else {
             val parsed = ParsedInput(input)
-            val toks = disambiguatedTokens(parsed)
-            if (toks.isEmpty()) return null
-            (canonical.isNotEmpty() && matchesTokens(toks, canonical, trad)) ||
-                (candidate.reading.isNotEmpty() && matchesTokens(toks, candidate.reading, trad))
+            if (parsed.letters.isEmpty()) return null
+            (canonical.isNotEmpty() && matchesAnyExactSegmentation(parsed, canonical, trad)) ||
+                (candidate.reading.isNotEmpty() && matchesAnyExactSegmentation(parsed, candidate.reading, trad))
         }
         if (!isLiteralMatch) return null
         val effectiveReading = canonical.ifEmpty { candidate.reading }
@@ -1443,7 +1452,17 @@ class NaviLexiconEngine(
                 }
                 for (seg in segments) {
                     if (!seg.isEmoji && seg.matchedInput.isNotEmpty()) {
-                        validatedSelectionPrefLocked(seg.matchedInput, seg)?.let { selectionUpdates.add(it) }
+                        validatedSelectionPrefLocked(seg.matchedInput, seg)?.let { sp ->
+                            selectionUpdates.add(sp)
+                            val trad = seg.traditionalText
+                            val canonical = canonicalizeReadingLocked(seg.reading, seg.canonicalReading, trad)
+                            val effectiveReading = canonical.ifEmpty { seg.reading }
+                            val tag = fwTagByTextAndReading["$trad|$effectiveReading"]
+                                ?: fwTagByTextAndReading["$trad|${seg.reading}"]
+                            if (isLexicalVariantTag(tag)) {
+                                selectionUpdates.add("lx:$tag" to "text:$trad")
+                            }
+                        }
                     }
                 }
             }
@@ -1456,7 +1475,7 @@ class NaviLexiconEngine(
                 if (finalText.isNotEmpty()) lastCommittedText = finalText
             }
 
-            if (memory.coinedSnapshot().revision != beforeUnigramRev) {
+            if (memory.coinedSnapshot().revision != beforeUnigramRev || selectionUpdates.isNotEmpty()) {
                 wordCache.removeAll()
                 t9WordCache.removeAll()
             }
@@ -1700,13 +1719,19 @@ class NaviLexiconEngine(
         if (parsedRomanization != null) {
             val p = ParsedInput(parsedRomanization.normalizedRaw)
             if (p.letters.isNotEmpty()) {
-                val tokens = disambiguatedTokens(p)
+                val resolvedSearchSegs = resolveTokenSegmentations(p)
+                val tokens = resolvedSearchSegs.primary
                 val hasImplicitDevoicedTone = tokens.any {
                     !isDisallowedInputSyllable(it.text) &&
                         Wugniu.isSonorantYinpingInput(it.text, opts.scheme, opts.checkedToneCoda)
                 }
-                val queryToneReqs = if (hasExplicitToneQuery || hasImplicitDevoicedTone) {
-                    tokens.map { tok ->
+                fun searchToneReqs(seq: List<Syllabifier.Token>): List<ToneRequirement> {
+                    val hasTone = hasExplicitToneQuery || seq.any {
+                        !isDisallowedInputSyllable(it.text) &&
+                            Wugniu.isSonorantYinpingInput(it.text, opts.scheme, opts.checkedToneCoda)
+                    }
+                    if (!hasTone) return emptyList()
+                    return seq.map { tok ->
                         if (p.tone1Ends.contains(tok.end) ||
                             parsedRomanization.acuteLetterIndices.any { it in tok.start until tok.end } ||
                             (!isDisallowedInputSyllable(tok.text) && Wugniu.isSonorantYinpingInput(tok.text, opts.scheme, opts.checkedToneCoda))
@@ -1716,14 +1741,21 @@ class NaviLexiconEngine(
                             ToneRequirement.ANY
                         }
                     }
-                } else {
-                    emptyList()
                 }
+                val queryToneReqs = searchToneReqs(tokens)
 
                 val exactMatches = wordsForTokens(tokens, queryToneReqs, limit)
                 for ((idx, e) in exactMatches.withIndex()) {
                     if (idx < 8 || e.score >= 7800) {
                         appendEntry(e.text, e.simp, e.reading, e.score, e.gloss, e.source, e.domain, e.yinping, e.fwTag, queryToneReqs)
+                    }
+                }
+                for (altSeq in (resolvedSearchSegs.equalCountAlternatives + resolvedSearchSegs.antiGluedAlternatives)) {
+                    val altReqs = searchToneReqs(altSeq)
+                    for (e in wordsForTokens(altSeq, altReqs, 8)) {
+                        if (e.score >= 4200) {
+                            appendEntry(e.text, e.simp, e.reading, e.score, e.gloss, e.source, e.domain, e.yinping, e.fwTag, altReqs)
+                        }
                     }
                 }
 
@@ -1896,7 +1928,8 @@ class NaviLexiconEngine(
         if (n <= 0) return LookupResult()
         val opts = _options
         val seg = activeSyllabifier.segment(p.letters, p.forced)
-        val tokens = disambiguatedTokens(p)
+        val resolvedSegs = resolveTokenSegmentations(p)
+        val tokens = resolvedSegs.primary
         var activeTokens = tokens
         val activeToneReqs = toneRequirements(tokens, p.tone1Ends)
         val whole = p.letterString(0, n)
@@ -1941,10 +1974,11 @@ class NaviLexiconEngine(
                 traditionalText = e.text,
                 reading = Wugniu.displayReading(e.reading, opts.distinguishesTsiedoe, opts.accent, opts.scheme, opts.checkedToneCoda, e.text),
                 canonicalReading = e.reading,
-                containsFunctionWord = e.fwTag != null || functionWordClusterTexts.contains(e.text),
+                containsFunctionWord = isGrammaticalFunctionTag(e.fwTag) || functionWordClusterTexts.contains(e.text),
                 matchedInput = matched,
                 comment = rawGloss,
-                kind = kind
+                kind = kind,
+                isUserMemory = e.source == "user"
             )
         }
 
@@ -1979,7 +2013,7 @@ class NaviLexiconEngine(
                         if (cpLen > 4 || usedTokens >= baseTokens.size) break
                         if (cpLen < 2 || usedTokens <= 0) continue
                         val canon = prefixParts.joinToString(" ") { it.reading }
-                        val hasFW = prefixParts.any { it.fwTag != null || functionWordClusterTexts.contains(it.text) }
+                        val hasFW = prefixParts.any { isGrammaticalFunctionTag(it.fwTag) || functionWordClusterTexts.contains(it.text) }
                         add(
                             Candidate(
                                 text = prefixParts.joinToString("") { if (opts.script == ScriptOutput.SIMPLIFIED) it.simp else it.text },
@@ -2017,6 +2051,96 @@ class NaviLexiconEngine(
         var hasExactWuWord = exactTokens.isNotEmpty()
         val literalExactTopScore = exactTokens.firstOrNull()?.score ?: 0
 
+        val secondaryEqualCoined = ArrayList<Entry>()
+        val secondaryEqualExact = ArrayList<Entry>()
+        val secondaryEqualSentenceCandidates = ArrayList<Candidate>()
+        for (altSeq in resolvedSegs.equalCountAlternatives) {
+            val altReqs = toneRequirements(altSeq, p.tone1Ends)
+            secondaryEqualCoined.addAll(matchingCoinedEntriesLocked(altSeq, altReqs))
+            val altWords = wordsForTokens(altSeq, altReqs, 12, whole, allowSelectionBoost = true)
+            if (altWords.isNotEmpty()) hasExactWuWord = true
+            secondaryEqualExact.addAll(altWords)
+            if (altSeq.size >= 2) {
+                val altPaths = sentencePaths(altSeq, altReqs)
+                for (path in altPaths.take(1)) {
+                    if (path.parts.size >= 2 || altSeq.any { it.kind != Syllabifier.Token.Kind.SYLLABLE }) {
+                        val trad = path.parts.joinToString("") { it.text }
+                        val dispText = path.parts.joinToString("") { if (opts.script == ScriptOutput.SIMPLIFIED) it.simp else it.text }
+                        val rdg = path.parts.joinToString(" ") { it.reading }
+                        val hasFW = path.parts.any { isGrammaticalFunctionTag(it.fwTag) || functionWordClusterTexts.contains(it.text) }
+                        secondaryEqualSentenceCandidates.add(
+                            Candidate(
+                                text = dispText,
+                                traditionalText = trad,
+                                reading = Wugniu.displayReading(rdg, opts.distinguishesTsiedoe, opts.accent, opts.scheme, opts.checkedToneCoda, trad),
+                                canonicalReading = rdg,
+                                containsFunctionWord = hasFW,
+                                matchedInput = fullRaw
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        if (secondaryEqualExact.size > 1) {
+            secondaryEqualExact.sortByDescending { it.score }
+        }
+
+        val secondaryAntiGluedEntries = ArrayList<Entry>()
+        val secondaryAntiGluedSentences = ArrayList<Candidate>()
+        val baseRefBounds = (resolvedSegs.displacedBaseTokens ?: tokens).mapTo(HashSet()) { it.end }
+        for (altSeq in resolvedSegs.antiGluedAlternatives) {
+            val altReqs = toneRequirements(altSeq, p.tone1Ends)
+            val altCoined = matchingCoinedEntriesLocked(altSeq, altReqs)
+            val altWords = wordsForTokens(altSeq, altReqs, 6, whole, allowSelectionBoost = true).filter { e ->
+                e.text.codePointLen() == altSeq.size &&
+                    e.score >= 4_200 &&
+                    !(tokens.size == 1 && e.text.toCodePointStrings().lastOrNull()?.let { modalExclamationSuffixes.contains(it) } == true)
+            }
+            if (altCoined.isNotEmpty() || altWords.isNotEmpty()) {
+                hasExactWuWord = true
+                secondaryAntiGluedEntries.addAll(altCoined)
+                secondaryAntiGluedEntries.addAll(altWords)
+            } else if (altSeq.size >= 3) {
+                val extraBounds = altSeq.map { it.end }.filter { !baseRefBounds.contains(it) }
+                val altPaths = sentencePaths(altSeq, altReqs)
+                val bridged = altPaths.firstOrNull { sentencePathBridgesExtraBoundaries(it, altSeq, extraBounds) }
+                if (bridged != null) {
+                    val trad = bridged.parts.joinToString("") { it.text }
+                    val dispText = bridged.parts.joinToString("") { if (opts.script == ScriptOutput.SIMPLIFIED) it.simp else it.text }
+                    val rdg = bridged.parts.joinToString(" ") { it.reading }
+                    val hasFW = bridged.parts.any { isGrammaticalFunctionTag(it.fwTag) || functionWordClusterTexts.contains(it.text) }
+                    secondaryAntiGluedSentences.add(
+                        Candidate(
+                            text = dispText,
+                            traditionalText = trad,
+                            reading = Wugniu.displayReading(rdg, opts.distinguishesTsiedoe, opts.accent, opts.scheme, opts.checkedToneCoda, trad),
+                            canonicalReading = rdg,
+                            containsFunctionWord = hasFW,
+                            matchedInput = fullRaw
+                        )
+                    )
+                }
+            }
+        }
+        if (secondaryAntiGluedEntries.size > 1) {
+            secondaryAntiGluedEntries.sortByDescending { it.score }
+        }
+
+        val displacedBaseEntries: List<Entry> = resolvedSegs.displacedBaseTokens?.let { baseSeq ->
+            if (baseSeq.none { isDisallowedInputSyllable(it.text) }) {
+                wordsForTokens(
+                    tokens = baseSeq,
+                    toneReqs = toneRequirements(baseSeq, p.tone1Ends),
+                    limit = if (baseSeq.size == 1) max(limit, 256) else 16,
+                    fullInputKey = whole,
+                    allowSelectionBoost = true
+                )
+            } else {
+                emptyList()
+            }
+        } ?: emptyList()
+
         val literalPaths = if (!hasDisallowedSharp && tokens.size >= 2) {
             sentencePaths(tokens, activeToneReqs)
         } else {
@@ -2032,7 +2156,7 @@ class NaviLexiconEngine(
                 val text = path.parts.joinToString("") { if (opts.script == ScriptOutput.SIMPLIFIED) it.simp else it.text }
                 val trad = path.parts.joinToString("") { it.text }
                 val reading = path.parts.joinToString(" ") { it.reading }
-                val hasFW = path.parts.any { it.fwTag != null || functionWordClusterTexts.contains(it.text) }
+                val hasFW = path.parts.any { isGrammaticalFunctionTag(it.fwTag) || functionWordClusterTexts.contains(it.text) }
                 Candidate(
                     text = text,
                     traditionalText = trad,
@@ -2168,6 +2292,9 @@ class NaviLexiconEngine(
             for (coinedEntry in coinedEntries) {
                 add(makeCandidate(coinedEntry, fullRaw), trigger = hasFullMatch && !latticePromoted)
             }
+            for (coinedEntry in secondaryEqualCoined) {
+                add(makeCandidate(coinedEntry, fullRaw), trigger = hasFullMatch && !latticePromoted)
+            }
 
             if (exactTokens.isEmpty()) {
                 for ((i, sc) in sentenceCandidates.withIndex()) {
@@ -2177,16 +2304,81 @@ class NaviLexiconEngine(
                             (i == 0 || (i < 3 && sc.traditionalText.contains("不")))
                     )
                     if (i == 0) addPrefixWords(tokens, sc.traditionalText)
+                    if (i == 0 && secondaryEqualExact.isNotEmpty()) {
+                        for (e in secondaryEqualExact.take(8)) {
+                            add(makeCandidate(e, fullRaw), trigger = hasFullMatch && !latticePromoted)
+                        }
+                    }
+                }
+                if (sentenceCandidates.isEmpty()) {
+                    for (e in secondaryEqualExact.take(8)) {
+                        add(makeCandidate(e, fullRaw), trigger = hasFullMatch && !latticePromoted)
+                    }
+                }
+                for (sc in secondaryEqualSentenceCandidates) {
+                    add(sc)
                 }
             } else {
                 val exactCap = if (tokens.size == 1) exactTokens.size else 12
-                for ((i, e) in exactTokens.take(exactCap).withIndex()) {
-                    add(makeCandidate(e, fullRaw), trigger = hasFullMatch && !latticePromoted && i < 3)
-                    if (i == 0) addPrefixWords(tokens, e.text)
+                val primaryHead = exactTokens[0]
+                add(makeCandidate(primaryHead, fullRaw), trigger = hasFullMatch && !latticePromoted)
+                addPrefixWords(tokens, primaryHead.text)
+
+                if (secondaryEqualExact.isEmpty()) {
+                    for ((idx, e) in exactTokens.drop(1).take(max(0, exactCap - 1)).withIndex()) {
+                        add(makeCandidate(e, fullRaw), trigger = hasFullMatch && !latticePromoted && idx < 2)
+                    }
+                } else {
+                    val mergedTail = (exactTokens.drop(1).take(max(0, exactCap - 1)) + secondaryEqualExact.take(8))
+                        .sortedByDescending { it.score }
+                    for ((idx, e) in mergedTail.take(14).withIndex()) {
+                        add(makeCandidate(e, fullRaw), trigger = hasFullMatch && !latticePromoted && idx < 3)
+                    }
                 }
                 for ((i, sc) in sentenceCandidates.withIndex()) {
                     add(sc, trigger = hasFullMatch && !latticePromoted && i < 2 && sc.traditionalText.startsWith("不"))
                 }
+                for (sc in secondaryEqualSentenceCandidates.take(1)) {
+                    add(sc)
+                }
+            }
+
+            if (secondaryAntiGluedEntries.isNotEmpty() || secondaryAntiGluedSentences.isNotEmpty()) {
+                val antiGluedCands = ArrayList<Candidate>()
+                val antiGluedSeen = HashSet(seen)
+                for (e in secondaryAntiGluedEntries.take(3)) {
+                    val disp = if (opts.script == ScriptOutput.SIMPLIFIED) e.simp else e.text
+                    if (antiGluedSeen.add(disp)) {
+                        antiGluedCands.add(makeCandidate(e, fullRaw))
+                    }
+                }
+                if (antiGluedCands.isEmpty()) {
+                    for (sc in secondaryAntiGluedSentences.take(2)) {
+                        if (antiGluedSeen.add(sc.text)) {
+                            antiGluedCands.add(sc)
+                        }
+                    }
+                }
+                if (antiGluedCands.isNotEmpty()) {
+                    if (tokens.size == 1 && !latticePromoted && !shouldPromoteMandarin) {
+                        val topAntiScore = secondaryAntiGluedEntries.firstOrNull()?.score ?: 0
+                        val insertIdx = if (topAntiScore >= 6_000) min(1, out.size) else min(2, out.size)
+                        out.addAll(insertIdx, antiGluedCands)
+                        for (c in antiGluedCands) {
+                            seen.add(c.text)
+                            if (triggers.size < 3) triggers.add(c.traditionalText)
+                        }
+                        pinnedHeadCount = max(pinnedHeadCount, min(insertIdx + antiGluedCands.size, out.size))
+                    } else {
+                        for (c in antiGluedCands) {
+                            add(c, trigger = hasFullMatch && !latticePromoted && triggers.size < 3)
+                        }
+                    }
+                }
+            }
+
+            for (e in displacedBaseEntries) {
+                add(makeCandidate(e, fullRaw))
             }
 
             if (opts.scheme == RomanizationScheme.WUGNIU && n in 2..6 && seg.syllables.size < n && p.tone1Ends.isEmpty()) {
@@ -2236,22 +2428,63 @@ class NaviLexiconEngine(
             for (mc in mandarinCandidates) add(mc)
         }
 
-        val tokenSeqs = if (activeTokens == tokens) listOf(tokens) else listOf(activeTokens, tokens)
-        for (tokenSeq in tokenSeqs) {
-            if (tokenSeq.size < 2) continue
-            for (len in (tokenSeq.size - 1) downTo 1) {
-                val prefixTokens = tokenSeq.subList(0, len)
-                val endLetterIdx = prefixTokens.last().end
-                if (endLetterIdx >= n) continue
-                if (prefixTokens.any { isDisallowedInputSyllable(it.text) }) {
-                    continue
-                }
-                val matched = p.rawPrefix(endLetterIdx)
-                val prefixKey = prefixTokens.joinToString("") { it.text }
-                val prefixLimit = if (len == 1) 256 else 16
-                val prefixToneReqs = if (activeToneReqs.size >= len) activeToneReqs.subList(0, len) else emptyList()
-                for (e in wordsForTokens(prefixTokens, prefixToneReqs, prefixLimit, prefixKey)) {
-                    add(makeCandidate(e, matched))
+        val prefixTokenSequences = ArrayList<List<Syllabifier.Token>>()
+        prefixTokenSequences.add(activeTokens)
+        if (activeTokens != tokens) prefixTokenSequences.add(tokens)
+        for (altSeq in resolvedSegs.equalCountAlternatives) {
+            if (!prefixTokenSequences.contains(altSeq)) prefixTokenSequences.add(altSeq)
+        }
+        resolvedSegs.displacedBaseTokens?.let { baseSeq ->
+            if (baseSeq.size >= 2 && !prefixTokenSequences.contains(baseSeq)) {
+                prefixTokenSequences.add(baseSeq)
+            }
+        }
+        val validPrefixSeqs = prefixTokenSequences.filter { it.size >= 2 }
+        val maxSeqLen = validPrefixSeqs.maxOfOrNull { it.size } ?: 0
+        if (maxSeqLen >= 2) {
+            for (len in (maxSeqLen - 1) downTo 1) {
+                if (len == 1 && validPrefixSeqs.size >= 2) {
+                    val fetchedBySeq = ArrayList<Pair<String, List<Entry>>>()
+                    val seenFirstEnd = HashSet<Int>()
+                    for (tokenSeq in validPrefixSeqs) {
+                        val prefixTokens = listOf(tokenSeq[0])
+                        val endLetterIdx = prefixTokens[0].end
+                        if (endLetterIdx >= n || !seenFirstEnd.add(endLetterIdx)) continue
+                        if (isDisallowedInputSyllable(prefixTokens[0].text)) continue
+                        val matched = p.rawPrefix(endLetterIdx)
+                        val prefixKey = prefixTokens[0].text
+                        val prefixToneReqs = toneRequirements(prefixTokens, p.tone1Ends)
+                        val list = wordsForTokens(prefixTokens, prefixToneReqs, 256, prefixKey)
+                        if (list.isNotEmpty()) {
+                            fetchedBySeq.add(matched to list)
+                        }
+                    }
+                    val headPreviewCount = 4
+                    for ((matched, entries) in fetchedBySeq) {
+                        for (e in entries.take(headPreviewCount)) {
+                            add(makeCandidate(e, matched))
+                        }
+                    }
+                    for ((matched, entries) in fetchedBySeq) {
+                        for (e in entries.drop(headPreviewCount)) {
+                            add(makeCandidate(e, matched))
+                        }
+                    }
+                } else {
+                    for (tokenSeq in validPrefixSeqs) {
+                        if (len >= tokenSeq.size) continue
+                        val prefixTokens = tokenSeq.subList(0, len)
+                        val endLetterIdx = prefixTokens.last().end
+                        if (endLetterIdx >= n) continue
+                        if (prefixTokens.any { isDisallowedInputSyllable(it.text) }) continue
+                        val matched = p.rawPrefix(endLetterIdx)
+                        val prefixKey = prefixTokens.joinToString("") { it.text }
+                        val prefixLimit = if (len == 1) 256 else 16
+                        val prefixToneReqs = toneRequirements(prefixTokens, p.tone1Ends)
+                        for (e in wordsForTokens(prefixTokens, prefixToneReqs, prefixLimit, prefixKey)) {
+                            add(makeCandidate(e, matched))
+                        }
+                    }
                 }
             }
         }
@@ -3504,6 +3737,7 @@ class NaviLexiconEngine(
             }
         }
 
+        val lexicalBoostsByTag = HashMap<String, Map<String, Int>>()
         val out = ArrayList<Entry>(entries.size + 4)
         val seenText = HashSet<String>(entries.size * 2)
         for (rawEntry in entries) {
@@ -3513,6 +3747,18 @@ class NaviLexiconEngine(
                 continue
             }
             val e = rawEntry.copy()
+            if (isLexicalVariantTag(tag)) {
+                val groupMax = maxScoreByTag[tag] ?: e.score
+                val boosts = lexicalBoostsByTag.getOrPut(tag) {
+                    memory.selectionPreferenceBoosts("lx:$tag")
+                }
+                val boost = boosts["text:${e.text}"] ?: 0
+                if (boost > 0) {
+                    e.score = groupMax + min(boost, 1_800)
+                }
+                if (seenText.add(e.text)) out.add(e)
+                continue
+            }
             if (tag == "{laon_loc}") {
                 val rewritten = rewriteLocativeLaon(e.text, e.reading, prefLaon)
                 if (rewritten != e.text) {
@@ -3637,7 +3883,7 @@ class NaviLexiconEngine(
         if (isEnd && spanLength == 1) {
             if (sentenceFinalParticles.contains(curr.text)) {
                 bonus += 1_550
-            } else if (curr.text == "在" && (curr.fwTag == "{leq/laq}" || curr.reading == "leq")) {
+            } else if (curr.fwTag == "{leq/laq}" || (curr.text == "在" && curr.reading == "leq")) {
                 bonus -= 900
             }
         }
@@ -3788,39 +4034,244 @@ class NaviLexiconEngine(
         return sortedPaths
     }
 
-    private fun disambiguatedTokens(p: ParsedInput): List<Syllabifier.Token> {
-        val key = p.rawString
-        tokenChoiceCache[key]?.let { return it }
-        val defaultTokens = activeSyllabifier.segment(p.letters, p.forced).tokens
-        var chosen = defaultTokens
-        if (defaultTokens.size >= 2 && p.letters.size <= 16 &&
-            defaultTokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
-        ) {
-            val aliases = Wugniu.yinpingNasalAliases.mapTo(HashSet()) { it.second }
-            val defaultUsesAlias = defaultTokens.any { aliases.contains(it.text) }
-            val alternatives = activeSyllabifier.minimalSyllableSegmentations(p.letters, p.forced, 6)
-                .filter { it.size == defaultTokens.size }
-                .filter { alt -> defaultUsesAlias || alt.none { aliases.contains(it.text) } }
-            if (alternatives.size >= 2) {
-                var bestScore = Int.MIN_VALUE
-                val defaultEnds = defaultTokens.map { it.end }
-                for (alt in alternatives) {
-                    if (alt.any { isDisallowedInputSyllable(it.text) }) {
-                        continue
-                    }
-                    val altReqs = toneRequirements(alt, p.tone1Ends)
-                    val score = sentencePaths(alt, altReqs).firstOrNull()?.score ?: continue
-                    if (score > bestScore || (score == bestScore && alt.map { it.end } == defaultEnds)) {
-                        bestScore = score
-                        chosen = alt
-                    }
+    private fun matchesAnyExactSegmentation(
+        p: ParsedInput,
+        entryReading: String,
+        entryText: String
+    ): Boolean {
+        val resolved = resolveTokenSegmentations(p)
+        if (matchesTokens(resolved.primary, entryReading, entryText)) return true
+        for (alt in resolved.equalCountAlternatives) {
+            if (matchesTokens(alt, entryReading, entryText)) return true
+        }
+        for (alt in resolved.antiGluedAlternatives) {
+            if (matchesTokens(alt, entryReading, entryText)) return true
+        }
+        val base = resolved.displacedBaseTokens
+        if (base != null && matchesTokens(base, entryReading, entryText)) return true
+        if (p.letters.size <= 18) {
+            val segs = activeSyllabifier.exactSyllableSegmentations(p.letters, p.forced, maxExtraSyllables = 2, limit = 12)
+            for (alt in segs) {
+                if (alt.none { isDisallowedInputSyllable(it.text) } && matchesTokens(alt, entryReading, entryText)) {
+                    return true
                 }
             }
         }
-        if (tokenChoiceCache.size > 2048) tokenChoiceCache.clear()
-        tokenChoiceCache[key] = chosen
-        return chosen
+        return false
     }
+
+    private fun resolveTokenSegmentations(p: ParsedInput): ResolvedTokenSegmentations {
+        val ctxSuffix = effectivePreviousContext?.let { "|ctx:$it" } ?: ""
+        val key = p.rawString + ctxSuffix
+        tokenChoiceCache[key]?.let { return it }
+
+        val defaultTokens = activeSyllabifier.segment(p.letters, p.forced).tokens
+        if (p.letters.size !in 2..18 || defaultTokens.isEmpty()) {
+            return ResolvedTokenSegmentations(primary = defaultTokens)
+        }
+
+        var completePrefixCount = 0
+        while (completePrefixCount < defaultTokens.size &&
+            defaultTokens[completePrefixCount].kind == Syllabifier.Token.Kind.SYLLABLE
+        ) {
+            completePrefixCount += 1
+        }
+        if (completePrefixCount < 1) {
+            return ResolvedTokenSegmentations(primary = defaultTokens)
+        }
+
+        val completeEnd = defaultTokens[completePrefixCount - 1].end
+        if (completeEnd < 2) {
+            return ResolvedTokenSegmentations(primary = defaultTokens)
+        }
+        val tailTokens = defaultTokens.drop(completePrefixCount)
+        val prefixForced = p.forced.filterTo(HashSet()) { it in 1 until completeEnd }
+        val rawPrefixSegs = activeSyllabifier.exactSyllableSegmentations(
+            p.letters.subList(0, completeEnd),
+            prefixForced,
+            maxExtraSyllables = 2,
+            limit = 12
+        )
+        val allCandidates: List<List<Syllabifier.Token>> = if (rawPrefixSegs.isEmpty()) {
+            listOf(defaultTokens)
+        } else {
+            rawPrefixSegs.map { it + tailTokens }
+        }
+
+        val nasalAliases = setOf("mh", "nh", "nk")
+        val defaultUsesAlias = defaultTokens.any { nasalAliases.contains(it.text) }
+        val defaultDevoicedStarts = defaultTokens
+            .filter { Wugniu.isNonStandaloneSonorantDevoiced(it.text, _options.scheme) }
+            .mapTo(HashSet()) { it.start }
+        val defaultBoundaries = defaultTokens.mapTo(HashSet()) { it.end }
+        val whole = p.letterString(0, p.letters.size)
+
+        fun isAllowedAlt(alt: List<Syllabifier.Token>): Boolean {
+            if (!defaultUsesAlias && alt.any { nasalAliases.contains(it.text) }) return false
+            if (alt.any { isDisallowedInputSyllable(it.text) }) return false
+            if (alt.size > defaultTokens.size) {
+                if (alt.any {
+                        Wugniu.isNonStandaloneSonorantDevoiced(it.text, _options.scheme) &&
+                            !defaultDevoicedStarts.contains(it.start)
+                    }
+                ) {
+                    return false
+                }
+                if (defaultTokens.size == 1 && alt.size == 2) {
+                    val s0 = alt[0].text
+                    val s1 = alt[1].text
+                    if (s0 == "m" || s0 == "n" || s1 == "m" || s1 == "n") return false
+                }
+            }
+            return true
+        }
+
+        fun scoreSegmentationWithTop(seq: List<Syllabifier.Token>): Triple<Int, Int, String?> {
+            val reqs = toneRequirements(seq, p.tone1Ends)
+            val coined = if (tailTokens.isEmpty()) matchingCoinedEntriesLocked(seq, reqs) else emptyList()
+            val exact = wordsForTokens(seq, reqs, 8, whole, allowSelectionBoost = true)
+            val coinedTop = coined.firstOrNull()?.score ?: 0
+            val exactWordTop = exact.firstOrNull()?.score ?: 0
+            val exactTop = max(coinedTop, exactWordTop)
+            val topText = if (coinedTop >= exactWordTop && coined.isNotEmpty()) {
+                coined.firstOrNull()?.text
+            } else {
+                exact.firstOrNull()?.text
+            }
+            val k = seq.size
+            val wholeWordScore = if (exactTop > 0) {
+                exactTop - segmentPenalty + if (k >= 2) 5_500 * (k - 1) else 0
+            } else {
+                Int.MIN_VALUE / 4
+            }
+            val pathScore = if (k >= 2) sentencePaths(seq, reqs).firstOrNull()?.score ?: wholeWordScore else wholeWordScore
+            return Triple(max(wholeWordScore, pathScore), exactTop, topText)
+        }
+
+        val sameCountAlts = allCandidates.filter { it.size == defaultTokens.size && isAllowedAlt(it) }
+        var bestSameSeq: List<Syllabifier.Token>? = null
+        var bestSameScore = Int.MIN_VALUE / 4
+        var bestSameExactTop = 0
+        var bestSameTopText: String? = null
+        val defaultEnds = defaultTokens.map { it.end }
+
+        for (alt in sameCountAlts) {
+            val (bScore, exTop, tText) = scoreSegmentationWithTop(alt)
+            if (bestSameSeq == null ||
+                bScore > bestSameScore ||
+                (bScore == bestSameScore && alt.map { it.end } == defaultEnds)
+            ) {
+                bestSameSeq = alt
+                bestSameScore = bScore
+                bestSameExactTop = exTop
+                bestSameTopText = tText
+            }
+        }
+
+        data class ScoredAntiGlued(
+            val tokens: List<Syllabifier.Token>,
+            val normScore: Int,
+            val exactTopScore: Int,
+            val topText: String?
+        )
+
+        val validAntiGlued = ArrayList<ScoredAntiGlued>()
+        for (alt in allCandidates) {
+            if (alt.size <= defaultTokens.size || !isAllowedAlt(alt)) continue
+            val extraSyls = alt.size - defaultTokens.size
+            val extraBounds = alt.map { it.end }.filter { !defaultBoundaries.contains(it) }
+            if (extraBounds.isEmpty()) continue
+            val altReqs = toneRequirements(alt, p.tone1Ends)
+
+            val coined = if (tailTokens.isEmpty()) matchingCoinedEntriesLocked(alt, altReqs) else emptyList()
+            val exact = if (tailTokens.isEmpty()) {
+                wordsForTokens(alt, altReqs, 8, whole, allowSelectionBoost = true).filter { e ->
+                    e.text.codePointLen() == alt.size &&
+                        e.score >= 4_200 &&
+                        !(defaultTokens.size == 1 && e.text.toCodePointStrings().lastOrNull()?.let { modalExclamationSuffixes.contains(it) } == true)
+                }
+            } else {
+                emptyList()
+            }
+            val coinedTop = coined.firstOrNull()?.score ?: 0
+            val exactWordTop = exact.firstOrNull()?.score ?: 0
+            val exactTop = max(coinedTop, exactWordTop)
+            val topText = if (coinedTop >= exactWordTop && coined.isNotEmpty()) {
+                coined.firstOrNull()?.text
+            } else {
+                exact.firstOrNull()?.text
+            }
+            var bridgedBestRaw: Int? = if (exactTop > 0) {
+                exactTop - segmentPenalty + 5_500 * max(0, alt.size - 1)
+            } else {
+                null
+            }
+            if (alt.size >= 3) {
+                val paths = sentencePaths(alt, altReqs)
+                val bridgedPath = paths.firstOrNull { sentencePathBridgesExtraBoundaries(it, alt, extraBounds) }
+                if (bridgedPath != null) {
+                    bridgedBestRaw = max(bridgedBestRaw ?: (Int.MIN_VALUE / 4), bridgedPath.score)
+                }
+            }
+            if (bridgedBestRaw != null) {
+                validAntiGlued.add(
+                    ScoredAntiGlued(
+                        tokens = alt,
+                        normScore = bridgedBestRaw - 5_500 * extraSyls,
+                        exactTopScore = exactTop,
+                        topText = topText
+                    )
+                )
+            }
+        }
+        validAntiGlued.sortByDescending { it.normScore }
+
+        val selBoosts = if (tailTokens.isEmpty()) memory.selectionPreferenceBoosts(whole) else emptyMap()
+        val chosen: List<Syllabifier.Token>
+        var displacedBase: List<Syllabifier.Token>? = null
+        if (bestSameSeq != null) {
+            val topAnti = validAntiGlued.firstOrNull()
+            if (topAnti != null) {
+                val sameSelBoost = bestSameTopText?.let { selBoosts["text:$it"] } ?: 0
+                val antiSelBoost = topAnti.topText?.let { selBoosts["text:$it"] } ?: 0
+                val shouldPromoteAnti = if (defaultTokens.size == 1) {
+                    (antiSelBoost > sameSelBoost && topAnti.exactTopScore + antiSelBoost >= bestSameExactTop) ||
+                        (bestSameExactTop < 7_500 && topAnti.exactTopScore > bestSameExactTop) ||
+                        topAnti.exactTopScore > bestSameExactTop + 800
+                } else {
+                    (antiSelBoost > sameSelBoost && antiSelBoost > 0) ||
+                        (bestSameExactTop == 0 && topAnti.normScore > bestSameScore)
+                }
+                if (shouldPromoteAnti) {
+                    displacedBase = bestSameSeq
+                    chosen = topAnti.tokens
+                } else {
+                    chosen = bestSameSeq
+                }
+            } else {
+                chosen = bestSameSeq
+            }
+        } else if (validAntiGlued.isNotEmpty()) {
+            chosen = validAntiGlued[0].tokens
+        } else {
+            chosen = defaultTokens
+        }
+
+        val finalEqualAlts = sameCountAlts.filter { it != chosen && it != displacedBase }
+        val finalAntiAlts = validAntiGlued.map { it.tokens }.filter { it != chosen }
+        val resolved = ResolvedTokenSegmentations(
+            primary = chosen,
+            equalCountAlternatives = finalEqualAlts,
+            antiGluedAlternatives = finalAntiAlts,
+            displacedBaseTokens = displacedBase
+        )
+        if (tokenChoiceCache.size > 2048) tokenChoiceCache.clear()
+        tokenChoiceCache[key] = resolved
+        return resolved
+    }
+
+    private fun disambiguatedTokens(p: ParsedInput): List<Syllabifier.Token> =
+        resolveTokenSegmentations(p).primary
 
     // MARK: - Mandarin Multi-Word Sentence Composition, Reverse Lookup & Idiomatic Coining
 
@@ -5155,6 +5606,46 @@ class NaviLexiconEngine(
             "箇", "搿", "嗰", "格", "迭", "埃", "哀", "伊", "這", "那", "哪", "啥", "幾",
             "一", "兩", "二", "三", "四", "五", "六", "七", "八", "九", "十", "半", "每", "各"
         )
+
+        internal fun isGrammaticalFunctionTag(tag: String?): Boolean =
+            tag != null && tag.startsWith("{")
+
+        internal fun isLexicalVariantTag(tag: String?): Boolean =
+            tag != null && tag.startsWith("[")
+
+        private val modalExclamationSuffixes: Set<String> = setOf("啊", "呀", "哇", "喔", "哦", "噢", "啦", "囉")
+
+        private fun sentencePathBridgesExtraBoundaries(
+            path: SentencePath,
+            tokens: List<Syllabifier.Token>,
+            extraBoundaries: List<Int>
+        ): Boolean {
+            if (extraBoundaries.isEmpty()) return true
+            data class Span(val start: Int, val end: Int, val entry: Entry)
+            val spans = ArrayList<Span>(path.parts.size)
+            var tokIdx = 0
+            for (part in path.parts) {
+                val k = max(1, part.reading.split(" ").count { it.isNotEmpty() })
+                if (tokIdx + k > tokens.size) return false
+                val startPos = tokens[tokIdx].start
+                val endPos = tokens[tokIdx + k - 1].end
+                spans.add(Span(startPos, endPos, part))
+                tokIdx += k
+            }
+            if (tokIdx != tokens.size) return false
+            for (b in extraBoundaries) {
+                val covering = spans.firstOrNull { it.start < b && b < it.end } ?: return false
+                val e = covering.entry
+                if (e.source != "user" && e.score < 4_200) return false
+                if (e.text.codePointLen() == 2) {
+                    val last = e.text.toCodePointStrings().lastOrNull()
+                    if (last != null && modalExclamationSuffixes.contains(last) && e.score < 9_500) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
         private val standaloneColloquialReading: Map<String, String> = mapOf(
             "問" to "men",
             "大" to "du",

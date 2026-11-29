@@ -749,10 +749,11 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
             text = e.text
         ),
         canonicalReading = e.reading,
-        containsFunctionWord = e.fwTag != null || functionWordClusterTexts.contains(e.text),
+        containsFunctionWord = NaviLexiconEngine.isGrammaticalFunctionTag(e.fwTag) || functionWordClusterTexts.contains(e.text),
         matchedInput = matched,
         comment = null,
-        kind = CandidateKind.Lexicon
+        kind = CandidateKind.Lexicon,
+        isUserMemory = e.source == "user"
     )
 
     val normSelectionKey: String = run {
@@ -820,7 +821,7 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
             checkedToneCoda = opts.checkedToneCoda,
             text = trad
         )
-        val hasFW = path.parts.any { it.fwTag != null || functionWordClusterTexts.contains(it.text) }
+        val hasFW = path.parts.any { NaviLexiconEngine.isGrammaticalFunctionTag(it.fwTag) || functionWordClusterTexts.contains(it.text) }
         val cand = Candidate(
             text = text,
             traditionalText = trad,
@@ -828,7 +829,8 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
             canonicalReading = canonReading,
             containsFunctionWord = hasFW,
             matchedInput = fullRaw,
-            kind = CandidateKind.Lexicon
+            kind = CandidateKind.Lexicon,
+            isUserMemory = path.parts.size == 1 && path.parts[0].source == "user"
         )
         sentenceCandidates.add(cand to path)
     }
@@ -903,7 +905,7 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
                             checkedToneCoda = opts.checkedToneCoda,
                             text = joinedTrad
                         )
-                        val hasFW = accParts.any { it.fwTag != null || functionWordClusterTexts.contains(it.text) }
+                        val hasFW = accParts.any { NaviLexiconEngine.isGrammaticalFunctionTag(it.fwTag) || functionWordClusterTexts.contains(it.text) }
                         add(
                             Candidate(
                                 text = joinedDisp,
@@ -1041,7 +1043,12 @@ private fun buildT9WordSpans(
                 }
                 var addPen = 0
                 if (isPrefixAtom) {
-                    addPen = if (atoms.isEmpty() && uCount == 1) 0 else 1_350
+                    val pd = (edge.atom as T9SpanAtom.T9Prefix).d
+                    addPen = when {
+                        atoms.isEmpty() && uCount == 1 -> 0
+                        pd.length == 1 && uCount >= 6 && start > 0 -> 2_100
+                        else -> 1_350
+                    }
                 } else if (uCount >= 3 && edge.atom is T9SpanAtom.T9Complete && edge.atom.d.length == 1) {
                     val prevForced = if (pos == 0) false else parsed.units[pos - 1].forcedAfter
                     val nextForced = if (edge.endUnit < uCount) parsed.units[edge.endUnit - 1].forcedAfter else false
@@ -1056,7 +1063,7 @@ private fun buildT9WordSpans(
                 if (seenKey.add(key)) {
                     collected.add(T9LatticeSpan(start, edge.endUnit, nextAtoms, nextReqs, nextPen))
                 }
-                if (!isPrefixAtom && collected.size < 80) {
+                if (!isPrefixAtom && (nextAtoms.size <= 1 || collected.size < 120)) {
                     dfs(edge.endUnit, nextAtoms, nextReqs, nextPen)
                 }
             }
@@ -1103,6 +1110,10 @@ private fun NaviLexiconEngine.evaluateT9LatticeViterbi(
 
             val isStart = i == 0
             val isEnd = sp.endUnit == uCount
+            val lastAtom = sp.atoms.lastOrNull()
+            val hasTrailingSingleDigitPrefix = !isStart && uCount >= 6 &&
+                lastAtom is T9SpanAtom.T9Prefix && lastAtom.d.length == 1
+            val effectiveSpanLength = if (hasTrailingSingleDigitPrefix) max(1, k - 1) else k
             for (base in best[i]) {
                 var best1: Pair<Int, NaviLexiconEngine.Entry>? = null
                 var best2: Pair<Int, NaviLexiconEngine.Entry>? = null
@@ -1110,7 +1121,7 @@ private fun NaviLexiconEngine.evaluateT9LatticeViterbi(
                     val s = base.score + entry.score - segmentPenalty - sp.penalty + contextBonus(
                         prev = base.parts.lastOrNull(),
                         curr = entry,
-                        spanLength = k,
+                        spanLength = effectiveSpanLength,
                         isStart = isStart,
                         isEnd = isEnd
                     )

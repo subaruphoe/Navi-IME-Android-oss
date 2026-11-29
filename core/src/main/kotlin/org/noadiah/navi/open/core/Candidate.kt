@@ -51,7 +51,8 @@ data class Candidate(
     val containsFunctionWord: Boolean = false,
     val matchedInput: String,
     val comment: String? = null,
-    val kind: CandidateKind = CandidateKind.Lexicon
+    val kind: CandidateKind = CandidateKind.Lexicon,
+    val isUserMemory: Boolean = false
 ) {
     val id: String get() = "$text|$reading|$matchedInput"
 
@@ -64,6 +65,7 @@ data class Candidate(
             matchedInput == other.matchedInput &&
             comment == other.comment &&
             kind == other.kind &&
+            isUserMemory == other.isUserMemory &&
             id == other.id
     }
 
@@ -74,6 +76,7 @@ data class Candidate(
         result = 31 * result + matchedInput.hashCode()
         result = 31 * result + (comment?.hashCode() ?: 0)
         result = 31 * result + kind.hashCode()
+        result = 31 * result + isUserMemory.hashCode()
         result = 31 * result + id.hashCode()
         return result
     }

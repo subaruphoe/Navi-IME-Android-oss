@@ -33,8 +33,8 @@ object NaviRepository {
     private const val EXPECTED_T9_SCHEMA_VERSION = 2
     private const val DB_STAMP_KEY = "navi.db.stamp.v4"
     private const val T9_DB_STAMP_KEY = "navi.t9db.stamp.v2"
-    private const val DB_HASH_TAG = "75938b90"
-    private const val T9_DB_HASH_TAG = "bd62d8b7"
+    private const val DB_HASH_TAG = "15fff19d"
+    private const val T9_DB_HASH_TAG = "b78604fa"
 
     @Volatile
     private var initialized = false

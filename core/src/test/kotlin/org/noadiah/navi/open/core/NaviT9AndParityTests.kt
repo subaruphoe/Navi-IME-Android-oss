@@ -265,12 +265,58 @@ class NaviT9AndParityTests {
             checkedToneCoda = CheckedToneCoda.FOLLOW_SCHEME
         )
         assertEquals("呱", vowels.firstOrNull { it.wugniu == "uaq" }?.traditional)
-        assertEquals(4_394, LexiconDomain.MEDICINE.estimatedEntryCount)
-        assertEquals(2_615, LexiconDomain.RELIGION.estimatedEntryCount)
-        assertEquals(5_130, LexiconDomain.NAMES.estimatedEntryCount)
-        assertEquals(5_084, LexiconDomain.COMPUTING.estimatedEntryCount)
-        assertEquals(1_456, LexiconDomain.SCIENCE_TECH.estimatedEntryCount)
-        assertEquals(4_526, LexiconDomain.BUSINESS.estimatedEntryCount)
-        assertEquals(5_899, LexiconDomain.LAW.estimatedEntryCount)
+        assertEquals(4_423, LexiconDomain.MEDICINE.estimatedEntryCount)
+        assertEquals(2_614, LexiconDomain.RELIGION.estimatedEntryCount)
+        assertEquals(5_131, LexiconDomain.NAMES.estimatedEntryCount)
+        assertEquals(5_210, LexiconDomain.COMPUTING.estimatedEntryCount)
+        assertEquals(1_484, LexiconDomain.SCIENCE_TECH.estimatedEntryCount)
+        assertEquals(4_529, LexiconDomain.BUSINESS.estimatedEntryCount)
+        assertEquals(5_900, LexiconDomain.LAW.estimatedEntryCount)
+        assertEquals(1_444, LexiconDomain.LINGUISTICS.estimatedEntryCount)
+        assertEquals(695, LexiconDomain.SLANG.estimatedEntryCount)
+    }
+
+    @Test
+    fun ambiguousAntiGluingIdiomsDomainsAndLexicalVariants() {
+        val mem = UserMemoryStore(InMemoryKeyValueStore())
+        val baseOpts = EngineOptions(
+            distinguishesTsiedoe = false,
+            accent = AccentOptions.newStyle,
+            scheme = RomanizationScheme.WUGNIU
+        )
+        val engine = NaviLexiconEngine(
+            databaseFile = NaviCoreTests.databaseFile,
+            options = baseOpts,
+            memory = mem,
+            explicitT9DatabaseFile = NaviCoreTests.t9DatabaseFile
+        )
+
+        val khue = engine.candidates("khue", limit = 8).map { it.text }
+        assertTrue(khue.contains("塊"))
+        assertTrue(khue.contains("可愛"))
+        assertEquals("好可愛", engine.candidates("haukhue", limit = 5).firstOrNull()?.text)
+        assertTrue(engine.candidates("lie", limit = 5).any { it.text == "戀愛" })
+
+        assertEquals("苦口婆心", engine.candidates("khukheubushin", limit = 5).firstOrNull()?.text)
+        assertEquals("不由自主", engine.candidates("peqyeuzytsy", limit = 5).firstOrNull()?.text)
+        assertEquals("葉公好龍", engine.candidates("yiqkonhaulon", limit = 5).firstOrNull()?.text)
+
+        engine.options = baseOpts.copy(
+            scheme = RomanizationScheme.YAHWE,
+            enabledDomains = setOf(LexiconDomain.LINGUISTICS, LexiconDomain.SLANG)
+        )
+        val inyi = engine.candidates("inyi", limit = 10).map { it.text }
+        assertTrue(inyi.contains("意念"))
+        assertTrue(inyi.contains("音系"))
+        assertEquals("全濁聲母", engine.candidates("zhizohsenmu", limit = 5).firstOrNull()?.text)
+        assertTrue(engine.candidates("necioe", limit = 5).any { it.text == "內卷" })
+
+        engine.options = baseOpts
+        val keqCand = engine.candidates("keqsoe", limit = 10).first { it.text == "佮算" }
+        assertFalse(keqCand.containsFunctionWord)
+        engine.recordCommittedTurn(listOf(keqCand), keqCand, null)
+        assertEquals(0, mem.stats().wordCount)
+        assertEquals("佮算", engine.candidates("keqsoe", limit = 5).firstOrNull()?.text)
+        assertEquals("佮算", engine.candidates("kaqsoe", limit = 5).firstOrNull()?.text)
     }
 }

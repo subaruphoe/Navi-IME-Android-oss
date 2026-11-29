@@ -1763,19 +1763,21 @@ class Syllabifier(
         return out
     }
 
-    fun minimalSyllableSegmentations(
+    fun exactSyllableSegmentations(
         input: String,
         forced: Set<Int> = emptySet(),
-        limit: Int = 8
-    ): List<List<Token>> = minimalSyllableSegmentations(input.toList(), forced, limit)
+        maxExtraSyllables: Int = 2,
+        limit: Int = 12
+    ): List<List<Token>> = exactSyllableSegmentations(input.toList(), forced, maxExtraSyllables, limit)
 
-    fun minimalSyllableSegmentations(
+    fun exactSyllableSegmentations(
         letters: List<Char>,
         forced: Set<Int> = emptySet(),
-        limit: Int = 8
+        maxExtraSyllables: Int = 2,
+        limit: Int = 12
     ): List<List<Token>> {
         val n = letters.size
-        if (n == 0) return emptyList()
+        if (n == 0 || limit <= 0) return emptyList()
         val sylEdges = edges(letters, forced)
         val remaining = IntArray(n + 1) { Int.MAX_VALUE }
         remaining[n] = 0
@@ -1787,25 +1789,59 @@ class Syllabifier(
             }
         }
         if (remaining[0] == Int.MAX_VALUE) return emptyList()
-        val results = mutableListOf<List<Token>>()
-        val path = mutableListOf<Token>()
-        fun walk(i: Int) {
-            if (results.size >= limit) return
-            if (i == n) {
-                results.add(path.toList())
-                return
-            }
-            for (j in sylEdges[i].sortedDescending()) {
-                if (remaining[j] != Int.MAX_VALUE && remaining[j] + 1 == remaining[i]) {
-                    path.add(Token(letters.subList(i, j).joinToString(""), i, j, Token.Kind.SYLLABLE))
-                    walk(j)
-                    path.removeAt(path.lastIndex)
+        val minSyl = remaining[0]
+        val maxSyl = minSyl + maxOf(0, maxExtraSyllables)
+
+        val canReach = Array(maxSyl + 1) { BooleanArray(n + 1) }
+        canReach[0][n] = true
+        for (rem in 1..maxSyl) {
+            for (i in 0 until n) {
+                if (sylEdges[i].any { canReach[rem - 1][it] }) {
+                    canReach[rem][i] = true
                 }
             }
         }
-        walk(0)
+
+        val sortedEdges = sylEdges.map { it.sortedDescending() }
+        val results = mutableListOf<List<Token>>()
+        val path = mutableListOf<Token>()
+        fun walk(i: Int, rem: Int) {
+            if (results.size >= limit) return
+            if (rem == 0) {
+                if (i == n) {
+                    results.add(path.toList())
+                }
+                return
+            }
+            for (j in sortedEdges[i]) {
+                if (canReach[rem - 1][j]) {
+                    path.add(Token(letters.subList(i, j).joinToString(""), i, j, Token.Kind.SYLLABLE))
+                    walk(j, rem - 1)
+                    path.removeAt(path.lastIndex)
+                    if (results.size >= limit) return
+                }
+            }
+        }
+        for (targetSyl in minSyl..maxSyl) {
+            if (canReach[targetSyl][0]) {
+                walk(0, targetSyl)
+                if (results.size >= limit) break
+            }
+        }
         return results
     }
+
+    fun minimalSyllableSegmentations(
+        input: String,
+        forced: Set<Int> = emptySet(),
+        limit: Int = 8
+    ): List<List<Token>> = exactSyllableSegmentations(input.toList(), forced, maxExtraSyllables = 0, limit = limit)
+
+    fun minimalSyllableSegmentations(
+        letters: List<Char>,
+        forced: Set<Int> = emptySet(),
+        limit: Int = 8
+    ): List<List<Token>> = exactSyllableSegmentations(letters, forced, maxExtraSyllables = 0, limit = limit)
 
     companion object {
         private val singleCharBareSyllables: Set<String> = setOf("a", "e", "i", "o", "u", "y", "m", "n", "r")

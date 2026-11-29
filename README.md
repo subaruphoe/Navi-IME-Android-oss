@@ -22,8 +22,8 @@
    - 內建「系統原生（Android 12+ Material You 動態取色）」與「塔納赫（羊皮紙搭朱砂印泥）」兩款純向量參數化皮膚，零點陣圖資源開銷。
    - 自適應手機緊湊 10 鍵與平板／摺疊大屏 `11.5` 單位原生 11 鍵全寬佈局（含向下輕掃 Flick-Down 快捷輸入數字與符號）。
    - 內建輕量化子集字型回退（遍黑體 `Plangothic` 子集），確保罕用吳語正字與 CJK Extension B–I 擴展漢字（如 `𡍲`、`𠲎`、`𣿂`、`𤸬`）在各廠牌 Android 系統零豆腐塊顯示。
-3. **從多源語料到 `navi.sqlite`（Schema v3）再到即時組字的完整鏈路**
-   - `Tools/lexicon/build_navi.py` 將上游吳語詞表、老派單字表、異寫正字法規則、普通話混打詞表與 OpenCC 繁簡轉換編譯為單一 `navi.sqlite`。
+3. **從多源語料到 `navi.sqlite`（Schema v4）＋ `navi_t9.sqlite`（Schema v2）再到即時組字的完整鏈路**
+   - `Tools/lexicon/build_navi.py` 與 `build_navi_t9.py` 將上游吳語詞表、老派單字表、異寫正字法規則、支援專業領域過濾的普通話混打／反查詞表與 OpenCC 繁簡轉換編譯為雙 SQLite 詞庫。
    - `:core` 純 Kotlin/JVM 模組無 Android UI 依賴，可直接於桌面 JVM 執行完整單元測試與 `NaviCli` 終端機試打。
    - 引擎支援新派／中派／自訂 15 項口音合流、分尖團、三套正字法預設（「通用吳語」「上海話大詞典」「傳教士」）動態連動、聲調鍵（`´`）陰平過濾、自組詞記憶（LFU-Aging 水位線淘汰與退格反悔回滾），以及 Android 12+ 零系統提示橫幅（Zero-Toast）被動剪貼簿監聽。
 
@@ -50,9 +50,10 @@
 python3 -m unittest discover -s Tools/lexicon
 ```
 
-### 2. 重新建置 `navi.sqlite`（可選，倉庫已附帶預編譯詞庫）
+### 2. 重新建置 `navi.sqlite` 與 `navi_t9.sqlite`（可選，倉庫已附帶預編譯詞庫）
 ```bash
 python3 Tools/lexicon/build_navi.py
+python3 Tools/lexicon/build_navi_t9.py
 ```
 
 ### 3. 編譯 Android APK
@@ -104,8 +105,11 @@ Navi 輸入法的音系轉換、上海話詞庫、詞頻校準、普通話混打
 8. **THUOCL 清華大學開放中文詞庫**
    - 網站：http://thuocl.thunlp.org/
    - 致謝：清華大學自然語言處理與社會人文計算實驗室（領域詞條參考）
-9. **Plangothic（遍黑體）**
-   - 倉庫：https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic-Project
-   - 授權：`SIL Open Font License 1.1`（提供 CJK 擴展漢字子集字型回退）
+9. **Rime 霧凇拼音（`iDvel/rime-ice`）與 Wiktionary 維基詞典**
+   - 倉庫與來源：https://github.com/iDvel/rime-ice （`GPL-3.0`）、https://en.wiktionary.org/ （`CC BY-SA 4.0`）
+   - 致謝：常用四字成語、網絡熱詞、語言學術語及吳語實詞異寫校對參考
+10. **Plangothic（遍黑體）**
+    - 倉庫：https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic-Project
+    - 授權：`SIL Open Font License 1.1`（提供 CJK 擴展漢字子集字型回退）
 
 完整法律聲明與第三方授權條款全文請參閱 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

@@ -13,7 +13,7 @@ CREATE TABLE entry (
   syllable_count INTEGER NOT NULL,
   yinping INTEGER NOT NULL DEFAULT 0, -- 低 16 位：可讀陰平遮罩；高 16 位：兼有非陰平之同音雙調遮罩
   fw_tag TEXT,                    -- 虛詞標記，例如 {leq he}
-  domain TEXT                     -- 專業領域詞庫標籤（religion/names/computing/science_tech/business/law/medicine）
+  domain TEXT                     -- 專業領域詞庫標籤（religion/names/computing/science_tech/business/law/medicine/linguistics/slang）
 );
 CREATE INDEX entry_initials ON entry(initials, score DESC);
 CREATE INDEX entry_fuzzy ON entry(fuzzy_key, score DESC);
@@ -22,7 +22,7 @@ CREATE INDEX entry_text ON entry(text);
 -- 詞庫中實際出現的音節（IME 索引形式），供切分器使用
 CREATE TABLE syllable (text TEXT PRIMARY KEY, count INTEGER NOT NULL) WITHOUT ROWID;
 
--- 普通話混打／反查（無空格鍵改用表達式索引，不重複佔用資料表本體空間；v4 新增 domain 標籤）
+-- 普通話混打／反查（無空格鍵改用表達式索引，不重複佔用資料表本體空間）
 CREATE TABLE mandarin (
   id INTEGER PRIMARY KEY,
   text TEXT NOT NULL,
@@ -30,7 +30,7 @@ CREATE TABLE mandarin (
   pinyin TEXT NOT NULL,
   initials TEXT NOT NULL,
   score INTEGER NOT NULL,
-  domain TEXT                     -- 專業領域詞庫標籤（religion/names/computing/science_tech/business/law/medicine）
+  domain TEXT                     -- 專業領域詞庫標籤（常規詞為 NULL）
 );
 CREATE INDEX mandarin_key ON mandarin(replace(pinyin, ' ', ''), score DESC);
 CREATE INDEX mandarin_initials ON mandarin(initials, score DESC);

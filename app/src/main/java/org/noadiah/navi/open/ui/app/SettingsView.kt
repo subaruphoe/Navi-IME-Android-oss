@@ -1530,7 +1530,7 @@ private fun DomainLexiconsPage(
                 stateTick
                 SettingsSection(
                     header = t("下載型拓展詞庫"),
-                    footer = t("按需下載並開啟特定領域个拓展詞彙包（含藥品名稱、宗教、人名、電腦、科技、商業、法律），開啟後會解鎖對應个專業詞條並拉高候選排序。")
+                    footer = t("按需下載並開啟特定領域个拓展詞彙包（含藥品名稱、宗教、人名、電腦、科技、商業、法律、語言學、網絡熱詞），開啟後會解鎖對應个專業詞條並拉高候選排序。")
                 ) {
                     LexiconDomain.entries.forEachIndexed { idx, domain ->
                         val packState = manager.states[domain] ?: DomainPackManager.PackState.NotDownloaded
