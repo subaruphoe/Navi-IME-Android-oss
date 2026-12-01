@@ -4,9 +4,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -28,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -68,16 +72,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextMeasurer
@@ -88,6 +103,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
@@ -132,7 +148,7 @@ fun TopBar(
             model.showsKaomoji -> PredictionTopBarContent(model = model, theme = theme)
             model.englishMode -> ToolbarTopBarContent(model = model, theme = theme)
             model.isComposing -> ComposingTopBarContent(model = model, theme = theme)
-            model.candidates.isNotEmpty() && (model.activePanel == null || model.isMandarinReverseLookup) ->
+            model.candidates.isNotEmpty() && (model.activePanel == null || (model.activePanel == ToolbarPanel.DICTIONARY && model.isMandarinMode)) ->
                 PredictionTopBarContent(model = model, theme = theme)
             else -> ToolbarTopBarContent(model = model, theme = theme)
         }
@@ -290,6 +306,16 @@ private fun ToolbarTopBarContent(
             theme = theme,
             onClick = { model.togglePanel(ToolbarPanel.DICTIONARY) }
         )
+        ToolbarIcon(
+            customIcon = { tint ->
+                MandarinModeSwitchSymbol(tint = tint, modifier = Modifier.size(18.5.dp))
+            },
+            label = NaviI18n.text("普通話切換", model.uiScript),
+            isActive = model.isMandarinMode,
+            badgeText = "beta",
+            theme = theme,
+            onClick = { model.toggleMandarinMode() }
+        )
         Spacer(modifier = Modifier.weight(1f))
         ToolbarIcon(
             icon = Icons.Outlined.KeyboardHide,
@@ -322,10 +348,10 @@ fun PreeditView(
     Text(
         text = annotated,
         fontSize = 13.sp,
-        fontFamily = theme.fontFamily,
+        fontFamily = NaviFonts.latinSans,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier.height(16.dp)
+        modifier = modifier.padding(vertical = 1.dp)
     )
 }
 
@@ -339,6 +365,13 @@ private fun Modifier.reportsHold(model: KeyboardViewModel): Modifier =
         }
     }
 
+/** 僅對非 Emoji 的 `.Mandarin` 候選顯示上海話讀音標註；`.English` 與 Emoji 嚴格抑制。 */
+private fun displayWuReadingForCandidate(candidate: Candidate, showsWuReading: Boolean): String? {
+    if (!showsWuReading || candidate.kind != CandidateKind.Mandarin || candidate.isEmoji) return null
+    val wu = candidate.wuReading
+    return if (wu.isNullOrEmpty()) null else wu
+}
+
 @Composable
 fun CandidateStrip(
     model: KeyboardViewModel,
@@ -351,7 +384,8 @@ fun CandidateStrip(
         if (isKaomoji) rawCandidates else rawCandidates.distinctBy { it.id }
     }
     val primaryId = if (highlightsPrimary) candidates.firstOrNull()?.id else null
-    val isReverseLookup = model.isMandarinReverseLookup
+    val isMandarinMode = model.isMandarinMode
+    val showsWuReading = isMandarinMode && model.showWuReadingInMandarin
 
     LaunchedEffect(model.rawInput) {
         if (candidates.isNotEmpty()) {
@@ -377,7 +411,7 @@ fun CandidateStrip(
         state = listState,
         modifier = Modifier
             .fillMaxWidth()
-            .height(40.dp)
+            .height(if (showsWuReading) 42.dp else 40.dp)
             .reportsHold(model),
         contentPadding = PaddingValues(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -389,28 +423,47 @@ fun CandidateStrip(
             CandidateChip(
                 candidate = candidate,
                 isPrimary = if (isKaomoji) (highlightsPrimary && index == 0) else (candidate.id == primaryId),
-                hidesMandarinBadge = isReverseLookup,
-                onClick = { model.select(candidate) }
+                hidesMandarinBadge = isMandarinMode,
+                showsWuReading = showsWuReading,
+                onClick = { model.select(candidate) },
+                onLongPressUserMemory = if (candidate.isUserMemory) {
+                    { rect -> model.presentCandidateDeleteMenu(candidate, rect) }
+                } else {
+                    null
+                }
             )
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CandidateChip(
     candidate: Candidate,
     isPrimary: Boolean,
     hidesMandarinBadge: Boolean = false,
-    onClick: () -> Unit
+    showsWuReading: Boolean = false,
+    onClick: () -> Unit,
+    onLongPressUserMemory: ((Rect) -> Unit)? = null
 ) {
     val theme = currentNaviKeyboardTheme()
+    val condensedFont = remember { NaviFonts.latinCondensed() }
     val shape = CircleShape
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
+    var chipBounds by remember(candidate.id) { mutableStateOf<Rect?>(null) }
+    val activeWu = displayWuReadingForCandidate(candidate, showsWuReading)
+    val showsBadge = !hidesMandarinBadge && candidate.kind == CandidateKind.Mandarin
+    val a11yLabel = when {
+        activeWu != null -> "${candidate.text}，$activeWu"
+        showsBadge -> "${candidate.text}，普通話"
+        else -> candidate.text
+    }
 
-    Row(
+    Box(
         modifier = Modifier
-            .height(34.dp)
+            .height(if (showsWuReading) 40.dp else 34.dp)
+            .onGloballyPositioned { chipBounds = it.boundsInRoot() }
             .let { mod ->
                 when {
                     pressed -> mod.background(color = theme.pressedKeyFill, shape = shape)
@@ -424,28 +477,71 @@ fun CandidateChip(
                     else -> mod
                 }
             }
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = null,
-                onClick = onClick
+                onClick = onClick,
+                onLongClick = onLongPressUserMemory?.let { handler ->
+                    { chipBounds?.let { handler(it) } }
+                }
             )
-            .padding(horizontal = 13.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .semantics { contentDescription = a11yLabel }
+            .padding(horizontal = if (showsWuReading) 11.dp else 13.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = candidate.text,
-            fontSize = 19.5.sp,
-            fontFamily = theme.fontFamily,
-            fontWeight = if (isPrimary) FontWeight.Medium else FontWeight.Normal,
-            color = if (isPrimary) theme.primaryCandidateTextColor else theme.primaryTextColor
-        )
-        if (!hidesMandarinBadge && candidate.kind == CandidateKind.Mandarin) {
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = "普",
-                fontSize = 11.sp,
-                color = if (isPrimary) theme.primaryCandidateTextColor.copy(alpha = 0.78f) else theme.secondaryTextColor
-            )
+        if (showsWuReading) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(top = 0.5.dp, bottom = 1.5.dp)
+            ) {
+                Text(
+                    text = candidate.text,
+                    fontSize = 16.5.sp,
+                    lineHeight = 18.5.sp,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = if (isPrimary) FontWeight.Medium else FontWeight.Normal,
+                    color = if (isPrimary) theme.primaryCandidateTextColor else theme.primaryTextColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = TextStyle(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    )
+                )
+                Text(
+                    text = activeWu ?: " ",
+                    fontSize = 10.5.sp,
+                    lineHeight = 13.sp,
+                    fontFamily = condensedFont,
+                    color = if (isPrimary) theme.primaryCandidateTextColor.copy(alpha = 0.78f) else theme.secondaryTextColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(
+                        platformStyle = PlatformTextStyle(includeFontPadding = true)
+                    ),
+                    modifier = Modifier
+                        .widthIn(max = 112.dp)
+                        .alpha(if (activeWu == null) 0f else 1f)
+                )
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = candidate.text,
+                    fontSize = 19.5.sp,
+                    fontFamily = theme.fontFamily,
+                    fontWeight = if (isPrimary) FontWeight.Medium else FontWeight.Normal,
+                    color = if (isPrimary) theme.primaryCandidateTextColor else theme.primaryTextColor
+                )
+                if (showsBadge) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "普",
+                        fontSize = 11.sp,
+                        color = if (isPrimary) theme.primaryCandidateTextColor.copy(alpha = 0.78f) else theme.secondaryTextColor
+                    )
+                }
+            }
         }
     }
 }
@@ -453,6 +549,7 @@ fun CandidateChip(
 /**
  * 展開的候選面板，支援手機 5 欄、平板豎屏 8 欄、平板橫屏 10 欄，並採每頁 60 條增量載入保護字型快取記憶體。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CandidatePanel(
     model: KeyboardViewModel,
@@ -463,12 +560,14 @@ fun CandidatePanel(
         return
     }
     val theme = currentNaviKeyboardTheme()
+    val condensedFont = remember { NaviFonts.latinCondensed() }
     val cols = theme.dimensions.layoutClass.candidatePanelColumns
     val rowHeight = theme.dimensions.layoutClass.candidatePanelRowHeight.dp
     val scrollState = rememberScrollState()
     val allCandidates = model.panelCandidates
     var visibleLimit by remember(model.rawInput) { mutableIntStateOf(60) }
-    val hidesMandarinBadge = model.isMandarinReverseLookup
+    val hidesMandarinBadge = model.isMandarinMode
+    val showsWuReading = model.isMandarinMode && model.showWuReadingInMandarin
 
     val nearBottom by remember {
         derivedStateOf {
@@ -491,32 +590,78 @@ fun CandidatePanel(
     ) {
         CandidateFlowGrid(columnsCount = cols, rowHeight = rowHeight) {
             for (candidate in allCandidates.take(visibleLimit)) {
+                var cellBounds by remember(candidate.id) { mutableStateOf<Rect?>(null) }
+                val activeWu = displayWuReadingForCandidate(candidate, showsWuReading)
                 Box(
                     modifier = Modifier
                         .height(rowHeight)
+                        .onGloballyPositioned { cellBounds = it.boundsInRoot() }
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = { model.select(candidate) })
+                        .combinedClickable(
+                            onClick = { model.select(candidate) },
+                            onLongClick = if (candidate.isUserMemory) {
+                                { cellBounds?.let { model.presentCandidateDeleteMenu(candidate, it) } }
+                            } else {
+                                null
+                            }
+                        )
                         .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = candidate.text,
-                            fontSize = 21.sp,
-                            fontFamily = theme.fontFamily,
-                            color = theme.primaryTextColor,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                        if (!hidesMandarinBadge && candidate.kind == CandidateKind.Mandarin) {
-                            Spacer(modifier = Modifier.width(3.dp))
+                    if (showsWuReading) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(bottom = 1.dp)
+                        ) {
                             Text(
-                                text = "普",
-                                fontSize = 11.sp,
+                                text = candidate.text,
+                                fontSize = 18.sp,
+                                lineHeight = 20.sp,
+                                fontFamily = theme.fontFamily,
+                                color = theme.primaryTextColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                style = TextStyle(
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                )
+                            )
+                            Text(
+                                text = activeWu ?: " ",
+                                fontSize = 10.5.sp,
+                                lineHeight = 13.5.sp,
+                                fontFamily = condensedFont,
                                 color = theme.secondaryTextColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(
+                                    platformStyle = PlatformTextStyle(includeFontPadding = true)
+                                ),
+                                modifier = Modifier
+                                    .widthIn(max = 104.dp)
+                                    .alpha(if (activeWu == null) 0f else 1f)
+                            )
+                        }
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = candidate.text,
+                                fontSize = 21.sp,
+                                fontFamily = theme.fontFamily,
+                                color = theme.primaryTextColor,
                                 maxLines = 1,
                                 softWrap = false
                             )
+                            if (!hidesMandarinBadge && candidate.kind == CandidateKind.Mandarin) {
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "普",
+                                    fontSize = 11.sp,
+                                    color = theme.secondaryTextColor,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                 }
@@ -755,66 +900,172 @@ fun CandidateExpandButton(
     }
 }
 
+/**
+ * 雙層重疊交集虛線方框圖示（對齊 iOS `square.on.square.intersection.dashed`），供鍵盤工具列與設定頁說明共用。
+ */
+@Composable
+fun MandarinModeSwitchSymbol(
+    tint: Color,
+    modifier: Modifier = Modifier.size(18.dp)
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val strokePx = w * 0.088f
+        val cornerPx = w * 0.145f
+        val backOrigin = Offset(w * 0.08f, h * 0.08f)
+        val backSize = Size(w * 0.56f, h * 0.56f)
+        val frontOrigin = Offset(w * 0.36f, h * 0.36f)
+        val frontSize = Size(w * 0.56f, h * 0.56f)
+
+        // 左上方塊（僅繪製不落入右下方塊內部的上／左外框）
+        drawRoundRect(
+            color = tint,
+            topLeft = backOrigin,
+            size = backSize,
+            cornerRadius = CornerRadius(cornerPx, cornerPx),
+            style = Stroke(width = strokePx)
+        )
+        // 右下方塊完整外框
+        drawRoundRect(
+            color = tint,
+            topLeft = frontOrigin,
+            size = frontSize,
+            cornerRadius = CornerRadius(cornerPx, cornerPx),
+            style = Stroke(width = strokePx)
+        )
+        // 中間交集區斜向虛線紋理
+        val dash = PathEffect.dashPathEffect(floatArrayOf(w * 0.075f, w * 0.065f), 0f)
+        val ix1 = frontOrigin.x + strokePx * 0.8f
+        val iy1 = frontOrigin.y + strokePx * 0.8f
+        val ix2 = backOrigin.x + backSize.width - strokePx * 0.8f
+        val iy2 = backOrigin.y + backSize.height - strokePx * 0.8f
+        if (ix2 > ix1 && iy2 > iy1) {
+            drawLine(
+                color = tint.copy(alpha = 0.82f),
+                start = Offset(ix1, (iy1 + iy2) * 0.5f),
+                end = Offset((ix1 + ix2) * 0.5f, iy1),
+                strokeWidth = strokePx * 0.78f,
+                pathEffect = dash
+            )
+            drawLine(
+                color = tint.copy(alpha = 0.82f),
+                start = Offset(ix1, iy2),
+                end = Offset(ix2, iy1),
+                strokeWidth = strokePx * 0.78f,
+                pathEffect = dash
+            )
+            drawLine(
+                color = tint.copy(alpha = 0.82f),
+                start = Offset((ix1 + ix2) * 0.5f, iy2),
+                end = Offset(ix2, (iy1 + iy2) * 0.5f),
+                strokeWidth = strokePx * 0.78f,
+                pathEffect = dash
+            )
+        }
+    }
+}
+
 @Composable
 fun ToolbarIcon(
     icon: ImageVector? = null,
+    customIcon: (@Composable (Color) -> Unit)? = null,
     iconSize: Dp = 20.dp,
     iconWidth: Dp? = null,
     iconHeight: Dp? = null,
     text: String? = null,
     label: String,
     isActive: Boolean = false,
+    badgeText: String? = null,
     theme: NaviKeyboardTheme,
     onClick: () -> Unit
 ) {
     val inactiveColor = theme.toolbarTintColor ?: theme.secondaryTextColor
     val tint = if (isActive) theme.activeFunctionTextColor else inactiveColor
+    val extraTrailingWidth = if (badgeText == null) 0.dp else 13.dp
+    val totalWidth = 46.dp + extraTrailingWidth
+    val activePillShape = if (badgeText != null) RoundedCornerShape(10.dp) else CircleShape
 
     Box(
         modifier = Modifier
-            .width(46.dp)
+            .width(totalWidth)
             .fillMaxHeight()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
-                indication = ripple(bounded = false, radius = 20.dp, color = theme.primaryTextColor),
+                indication = ripple(bounded = false, radius = 22.dp, color = theme.primaryTextColor),
                 onClick = onClick
-            ),
-        contentAlignment = Alignment.Center
+            )
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.CenterStart
     ) {
         if (isActive) {
             Box(
                 modifier = Modifier
-                    .size(36.dp)
-                    .background(color = theme.activeFunctionKeyFill, shape = CircleShape)
+                    .align(Alignment.Center)
+                    .width(if (badgeText != null) 40.dp + extraTrailingWidth else 36.dp)
+                    .height(36.dp)
+                    .background(color = theme.activeFunctionKeyFill, shape = activePillShape)
             )
         }
-        if (icon != null) {
-            val sizeMod = if (iconWidth != null && iconHeight != null) {
-                Modifier.size(width = iconWidth, height = iconHeight)
-            } else {
-                Modifier.size(iconSize)
-            }
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = sizeMod
-            )
-        } else if (text != null) {
-            Text(
-                text = text,
-                fontSize = 17.5.sp,
-                fontFamily = theme.fontFamily,
-                fontWeight = FontWeight.SemiBold,
-                color = tint,
-                style = TextStyle(
-                    platformStyle = PlatformTextStyle(includeFontPadding = false),
-                    lineHeightStyle = LineHeightStyle(
-                        alignment = LineHeightStyle.Alignment.Center,
-                        trim = LineHeightStyle.Trim.Both
+        Box(
+            modifier = Modifier
+                .width(46.dp)
+                .fillMaxHeight(),
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                customIcon != null -> customIcon(tint)
+                icon != null -> {
+                    val sizeMod = if (iconWidth != null && iconHeight != null) {
+                        Modifier.size(width = iconWidth, height = iconHeight)
+                    } else {
+                        Modifier.size(iconSize)
+                    }
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = sizeMod
                     )
+                }
+                text != null -> {
+                    Text(
+                        text = text,
+                        fontSize = 17.5.sp,
+                        fontFamily = theme.fontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tint,
+                        style = TextStyle(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            lineHeightStyle = LineHeightStyle(
+                                alignment = LineHeightStyle.Alignment.Center,
+                                trim = LineHeightStyle.Trim.Both
+                            )
+                        )
+                    )
+                }
+            }
+        }
+        if (badgeText != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .width(40.dp + extraTrailingWidth)
+                    .height(36.dp),
+                contentAlignment = Alignment.BottomEnd
+            ) {
+                Text(
+                    text = badgeText,
+                    fontSize = 7.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.2).sp,
+                    color = tint,
+                    style = TextStyle(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    ),
+                    modifier = Modifier.padding(end = 4.5.dp, bottom = 5.dp)
                 )
-            )
+            }
         }
     }
 }
@@ -1090,9 +1341,9 @@ private fun ClipboardTabPill(
 }
 
 /**
- * 詞庫速查與「反查普通話」彈窗（對齊 iOS Build 24）：
- * - 預設速查態：頂部全寬無邊框膠囊按鈕「反查普通話」，下方為搜尋欄（支援陰平聲調顯示）與結果列表；
- * - 反查普通話態：頂部常駐「打漢語拼音...」標題，下方按用戶實際選字粒度渲染上標上海話讀音、下排漢字的注音積木塊，並自動平滑滾至最新一行。
+ * 詞庫速查與普通話注音積木彈窗：
+ * - 上海話模式：顯示搜尋列（支援內嵌拼音組字、T9 與候選條選詞）＋ 快捷查詢膠囊 ＋ 詞條結果列表；
+ * - 普通話模式：直接打開「打漢語拼音...」注音積木面板，鍵盤走完整漢語拼音組字直接上屏，白框即時監聽選字並以積木塊（上標上海話讀音、下排漢字）流式排列與自動滾動。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1102,9 +1353,9 @@ fun DictionaryPopupView(
 ) {
     val theme = currentNaviKeyboardTheme()
     fun t(key: String) = NaviI18n.text(key, model.uiScript)
-    val isReverseLookup = model.isMandarinReverseLookup
+    val isMandarin = model.isMandarinMode
     val shape = RoundedCornerShape(14.dp)
-    val popupHeight = theme.dictionaryHeight(isReverseLookup)
+    val popupHeight = theme.dictionaryHeight(isMandarin)
 
     Column(
         modifier = modifier
@@ -1118,7 +1369,7 @@ fun DictionaryPopupView(
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        if (isReverseLookup) {
+        if (isMandarin) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1160,34 +1411,8 @@ fun DictionaryPopupView(
                 Spacer(modifier = Modifier.fillMaxSize())
             }
         } else {
-            // 頂部全寬度無邊框膠囊按鈕「反查普通話」
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(theme.dictionaryReverseButtonHeight)
-                    .clip(CircleShape)
-                    .background(color = theme.capsuleFill, shape = CircleShape)
-                    .clickable { model.activateMandarinReverseLookup() }
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
-                    contentDescription = null,
-                    tint = theme.secondaryTextColor,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = t("反查普通話"),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = theme.secondaryTextColor
-                )
-            }
-
             val query = model.dictionaryQuery
+            val markedText = model.dictionaryMarkedText
             val formattedQuery = model.formattedDictionaryQuery
             val results = model.dictionaryResults
 
@@ -1199,7 +1424,7 @@ fun DictionaryPopupView(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .height(32.dp)
+                        .height(34.dp)
                         .background(color = theme.capsuleFill, shape = CircleShape)
                         .padding(start = 10.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1211,7 +1436,7 @@ fun DictionaryPopupView(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    if (query.isEmpty()) {
+                    if (query.isEmpty() && markedText.isEmpty()) {
                         Text(
                             text = t("打拼音或貼漢字速查…"),
                             fontSize = 14.sp,
@@ -1221,11 +1446,32 @@ fun DictionaryPopupView(
                             modifier = Modifier.weight(1f)
                         )
                     } else {
+                        val combinedQuery = buildAnnotatedString {
+                            if (formattedQuery.isNotEmpty()) {
+                                withStyle(
+                                    SpanStyle(
+                                        color = theme.primaryTextColor,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                ) {
+                                    append(formattedQuery)
+                                }
+                            }
+                            if (markedText.isNotEmpty()) {
+                                withStyle(
+                                    SpanStyle(
+                                        color = theme.accentTextColor,
+                                        fontWeight = FontWeight.Medium,
+                                        textDecoration = TextDecoration.Underline
+                                    )
+                                ) {
+                                    append(markedText)
+                                }
+                            }
+                        }
                         Text(
-                            text = formattedQuery,
+                            text = combinedQuery,
                             fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = theme.primaryTextColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
@@ -1344,14 +1590,14 @@ fun DictionaryPopupView(
                             Text(
                                 text = entry.reading,
                                 fontSize = 13.sp,
-                                fontFamily = NaviFonts.sansSerifCondensed(LocalContext.current),
+                                fontFamily = NaviFonts.latinCondensed(),
                                 color = theme.secondaryTextColor,
                                 modifier = Modifier
                                     .background(
                                         color = theme.capsuleFill,
                                         shape = RoundedCornerShape(5.dp)
                                     )
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .padding(horizontal = 6.dp, vertical = 2.5.dp)
                             )
                             Spacer(modifier = Modifier.weight(1f))
                             if (!entry.comment.isNullOrEmpty()) {
@@ -1389,7 +1635,7 @@ private fun ReverseLookupBlockChip(
             Text(
                 text = block.reading.ifEmpty { " " },
                 fontSize = 11.5.sp,
-                fontFamily = NaviFonts.sansSerifCondensed(LocalContext.current),
+                fontFamily = NaviFonts.latinCondensed(),
                 color = theme.secondaryTextColor,
                 maxLines = 1
             )

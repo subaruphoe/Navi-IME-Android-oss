@@ -4,6 +4,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +20,10 @@ interface TextOutput {
     fun deleteBackward()
     val supportsMarkedText: Boolean get() = false
     fun setMarkedText(text: String) {}
+    /** 設定／替換暫定文字並指定暫定文字內的游標位置（UTF-16 偏移量；`null` 表示置於末尾）。 */
+    fun setMarkedText(text: String, selectedUTF16Offset: Int?) {
+        setMarkedText(text)
+    }
     fun unmarkText() {}
     val contextTextForLookup: String? get() = null
     val hasTextBeforeCursor: Boolean get() = true
@@ -30,17 +36,23 @@ class BufferTextOutput(var text: String = "") : TextOutput {
     var markedText: String = ""
         private set
 
+    /** 當前暫定文字內的游標 UTF-16 偏移量（無暫定文字時為 `null`）。 */
+    var markedCursorOffset: Int? = null
+        private set
+
     var cursorOffset: Int = 0
         private set
 
     override fun insert(text: String) {
         markedText = ""
+        markedCursorOffset = null
         this.text += text
     }
 
     override fun deleteBackward() {
         if (markedText.isNotEmpty()) {
             markedText = ""
+            markedCursorOffset = null
             return
         }
         if (text.isNotEmpty()) {
@@ -53,11 +65,19 @@ class BufferTextOutput(var text: String = "") : TextOutput {
 
     override fun setMarkedText(text: String) {
         markedText = text
+        markedCursorOffset = text.length
+    }
+
+    override fun setMarkedText(text: String, selectedUTF16Offset: Int?) {
+        markedText = text
+        val maxLen = text.length
+        markedCursorOffset = min(max(selectedUTF16Offset ?: maxLen, 0), maxLen)
     }
 
     override fun unmarkText() {
         text += markedText
         markedText = ""
+        markedCursorOffset = null
     }
 
     override val contextTextForLookup: String?
@@ -85,7 +105,8 @@ class InputSession(
 ) {
     private data class SelectedSegmentSnapshot(
         val remainingInputCountAtSelection: Int,
-        val removedTouchSamples: Map<Int, KeyTouchSample>
+        val removedTouchSamples: Map<Int, KeyTouchSample>,
+        val consumedLockSnapshots: List<LockedSyllableSnapshot> = emptyList()
     )
 
     private data class LockedSyllableSnapshot(
@@ -159,6 +180,24 @@ class InputSession(
     var isComposing: Boolean = false
         private set
 
+    /** 內嵌組字期間由長按空白鍵移動的光標位置（位於 `rawInput` 內的字元偏移 `0..<rawInput.length`；`null` 表示位於最末端 `rawInput.length`）。 */
+    var composingCursorIndex: Int? = null
+        private set
+
+    /** 臨時接管組字與上屏輸出的覆寫目標（如上海話模式下展開詞典搜尋欄時將選詞寫入搜尋框，不寫入宿主 `output` 亦不記錄個人記憶）。 */
+    var overrideOutput: TextOutput? = null
+        set(value) {
+            if (field !== value) {
+                field = value
+                isMarking = false
+                lastMarkedText = ""
+                lastMarkedCursorOffset = null
+            }
+        }
+
+    private val activeOutput: TextOutput?
+        get() = overrideOutput ?: output
+
     var engine: InputEngine = engine
         set(value) {
             field = value
@@ -189,6 +228,7 @@ class InputSession(
 
     private var isMarking: Boolean = false
     private var lastMarkedText: String = ""
+    private var lastMarkedCursorOffset: Int? = null
 
     /** 組字中直接輸入標點／字面量時，暫存 `commitBest()` 產生的文字，與標點合併為單次原子輸出。 */
     private var deferredCommitBuffer: String? = null
@@ -245,7 +285,7 @@ class InputSession(
         isSelectingSyllable = false
         highlightedSyllableIndex = 0
         (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
-        rawInput += digit
+        insertIntoRawInput(digit, touchSample = null)
         refresh()
         onStateChanged?.invoke()
     }
@@ -265,7 +305,13 @@ class InputSession(
         isSelectingSyllable = false
         highlightedSyllableIndex = 0
         (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
-        rawInput += digits.joinToString("")
+        if (composingCursorIndex != null) {
+            for (d in digits) {
+                insertIntoRawInput(d, touchSample = null)
+            }
+        } else {
+            rawInput += digits.joinToString("")
+        }
         refresh()
         onStateChanged?.invoke()
     }
@@ -290,10 +336,17 @@ class InputSession(
         val originalDigits = rawInput.substring(firstDigitIdx, endIdx)
         val prefix = rawInput.substring(0, firstDigitIdx)
         var suffix = rawInput.substring(endIdx)
-        if (suffix.startsWith('\'')) {
+        val removedTrailingApos = suffix.startsWith('\'')
+        if (removedTrailingApos) {
             suffix = suffix.substring(1)
         }
         val inserted = option.text + "'"
+        val delta = inserted.length - originalDigits.length - (if (removedTrailingApos) 1 else 0)
+        for (i in syllableLockSnapshots.indices) {
+            if (syllableLockSnapshots[i].prefixLength >= endIdx) {
+                syllableLockSnapshots[i].prefixLength += delta
+            }
+        }
         syllableLockSnapshots.add(
             LockedSyllableSnapshot(
                 prefixLength = prefix.length,
@@ -302,10 +355,34 @@ class InputSession(
                 remainingCountAfterLock = suffix.length
             )
         )
+        syllableLockSnapshots.sortBy { it.prefixLength }
+        val newRawInput = prefix + inserted + suffix
+        val cur = composingCursorIndex
+        if (cur != null && cur > firstDigitIdx) {
+            val nextCur = if (cur >= endIdx) (cur + delta) else (prefix.length + inserted.length)
+            composingCursorIndex = if (nextCur < newRawInput.length) nextCur else null
+        }
         isSelectingSyllable = false
         highlightedSyllableIndex = 0
-        rawInput = prefix + inserted + suffix
+        rawInput = newRawInput
         return true
+    }
+
+    private fun isTrailingApostropheOfLockedSyllable(index: Int, str: String): Boolean {
+        if (index < 0 || index >= str.length || str[index] != '\'') return false
+        return syllableLockSnapshots.any { it.prefixLength + it.insertedLength - 1 == index }
+    }
+
+    private fun restoreSyllableLocks(consumedLocks: List<LockedSyllableSnapshot>?, shiftingExistingBy: Int) {
+        if (shiftingExistingBy > 0) {
+            for (i in syllableLockSnapshots.indices) {
+                syllableLockSnapshots[i].prefixLength += shiftingExistingBy
+            }
+        }
+        if (!consumedLocks.isNullOrEmpty()) {
+            syllableLockSnapshots.addAll(consumedLocks)
+            syllableLockSnapshots.sortBy { it.prefixLength }
+        }
     }
 
     private val activeHighlightedSyllableOption: SyllableOption?
@@ -331,12 +408,58 @@ class InputSession(
 
     private val effectiveLookupInput: String
         get() {
+            val cur = composingCursorIndex
+            if (cur != null) {
+                val clamped = min(max(cur, 0), rawInput.length)
+                return rawInput.substring(0, clamped)
+            }
             val opt = activeHighlightedSyllableOption
             if (opt != null) {
                 previewInputForSyllableOption(opt)?.let { return it }
             }
             return rawInput
         }
+
+    private val effectiveTouchSamples: Map<Int, KeyTouchSample>
+        get() {
+            if (activeHighlightedSyllableOption != null) return emptyMap()
+            val cur = composingCursorIndex
+            if (cur != null) return touchSamples.filterKeys { it < cur }
+            return touchSamples.toMap()
+        }
+
+    private fun insertIntoRawInput(character: String, touchSample: KeyTouchSample?) {
+        val cur = composingCursorIndex
+        if (cur == null || cur < 0 || cur >= rawInput.length) {
+            composingCursorIndex = null
+            val index = rawInput.length
+            if (touchSample != null && character != "'" && (touchSample.alt1 != null || touchSample.alt2 != null)) {
+                touchSamples[index] = touchSample
+            }
+            rawInput += character
+            return
+        }
+        val delta = character.length
+        if (touchSamples.isNotEmpty() || (touchSample != null && character != "'")) {
+            val shifted = mutableMapOf<Int, KeyTouchSample>()
+            for ((k, v) in touchSamples) {
+                shifted[if (k >= cur) k + delta else k] = v
+            }
+            if (touchSample != null && character != "'" && (touchSample.alt1 != null || touchSample.alt2 != null)) {
+                shifted[cur] = touchSample
+            }
+            touchSamples.clear()
+            touchSamples.putAll(shifted)
+        }
+        for (i in syllableLockSnapshots.indices) {
+            if (syllableLockSnapshots[i].prefixLength >= cur) {
+                syllableLockSnapshots[i].prefixLength += delta
+            }
+        }
+        rawInput = rawInput.substring(0, cur) + character + rawInput.substring(cur)
+        val nextCur = cur + delta
+        composingCursorIndex = if (nextCur < rawInput.length) nextCur else null
+    }
 
     /** 九鍵左下角「選拼音」鍵：首次按下聚焦高亮頂部首個讀音，再次按下循環切換至下一個讀音，並即時同步更新候選詞與內嵌預編輯。 */
     fun toggleOrAdvanceSyllableSelection() {
@@ -366,30 +489,33 @@ class InputSession(
     fun type(character: String, touchSample: KeyTouchSample?) {
         ClipboardHistoryStore.shared.notifyTypingActivity()
         if (character == "´") {
-            val last = rawInput.lastOrNull()
-            if (last != null && (last in 'a'..'z' || last in '2'..'9')) {
+            val cur = composingCursorIndex
+            val inspectChar: Char? = when {
+                cur != null && cur > 0 && cur <= rawInput.length -> rawInput[cur - 1]
+                cur == null -> rawInput.lastOrNull()
+                else -> null
+            }
+            if (inspectChar != null && (inspectChar in 'a'..'z' || inspectChar in '2'..'9')) {
                 canUndoLastCommitMemory = false
                 isSelectingSyllable = false
                 highlightedSyllableIndex = 0
                 (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
-                rawInput += "´"
+                insertIntoRawInput("´", touchSample = null)
                 refresh()
                 onStateChanged?.invoke()
             }
             return
         }
+        val cur = composingCursorIndex
+        val allowsApostropheHere = if (cur != null) cur > 0 else rawInput.isNotEmpty()
         if (character.length == 1) {
             val c = character[0]
-            if (c in 'a'..'z' || (c == '\'' && rawInput.isNotEmpty())) {
+            if (c in 'a'..'z' || (c == '\'' && allowsApostropheHere)) {
                 canUndoLastCommitMemory = false
                 isSelectingSyllable = false
                 highlightedSyllableIndex = 0
                 (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
-                val index = rawInput.length
-                if (touchSample != null && c != '\'' && (touchSample.alt1 != null || touchSample.alt2 != null)) {
-                    touchSamples[index] = touchSample
-                }
-                rawInput += character
+                insertIntoRawInput(character, touchSample = touchSample)
                 refresh()
                 onStateChanged?.invoke()
                 return
@@ -414,6 +540,14 @@ class InputSession(
         ClipboardHistoryStore.shared.notifyTypingActivity()
         canUndoLastCommitMemory = false
         (engine as? NaviLexiconEngine)?.memory?.notifyTypingActivity()
+        if (composingCursorIndex != null) {
+            for ((ch, sample) in items) {
+                insertIntoRawInput(ch, touchSample = sample)
+            }
+            refresh()
+            onStateChanged?.invoke()
+            return
+        }
         var nextIndex = rawInput.length
         val sb = StringBuilder(items.size)
         for ((ch, sample) in items) {
@@ -443,7 +577,7 @@ class InputSession(
         } else {
             canUndoLastCommitMemory = false
             clearPredictions()
-            output?.insert(text)
+            activeOutput?.insert(text)
             onDidInsertLiteral?.invoke(text)
         }
         onStateChanged?.invoke()
@@ -453,6 +587,108 @@ class InputSession(
         ClipboardHistoryStore.shared.notifyTypingActivity()
         isSelectingSyllable = false
         highlightedSyllableIndex = 0
+        val cur = composingCursorIndex
+        if (cur != null) {
+            if (cur > 0 && cur <= rawInput.length) {
+                val removeIdx = cur - 1
+                val lockIdx = syllableLockSnapshots.indexOfFirst {
+                    it.prefixLength + it.insertedLength - 1 == removeIdx
+                }
+                if (lockIdx >= 0 && rawInput[removeIdx] == '\'') {
+                    val lockSnap = syllableLockSnapshots.removeAt(lockIdx)
+                    val lockStart = lockSnap.prefixLength
+                    val lockEnd = lockSnap.prefixLength + lockSnap.insertedLength
+                    val origCount = lockSnap.originalDigits.length
+                    val delta = origCount - lockSnap.insertedLength
+                    if (touchSamples.isNotEmpty()) {
+                        val shifted = mutableMapOf<Int, KeyTouchSample>()
+                        for ((k, v) in touchSamples) {
+                            if (k < lockStart) {
+                                shifted[k] = v
+                            } else if (k >= lockEnd) {
+                                shifted[k + delta] = v
+                            }
+                        }
+                        touchSamples.clear()
+                        touchSamples.putAll(shifted)
+                    }
+                    for (i in syllableLockSnapshots.indices) {
+                        if (syllableLockSnapshots[i].prefixLength >= lockEnd) {
+                            syllableLockSnapshots[i].prefixLength += delta
+                        }
+                    }
+                    val prefix = rawInput.substring(0, lockStart)
+                    val suffix = rawInput.substring(lockEnd)
+                    rawInput = prefix + lockSnap.originalDigits + suffix
+                    val nextCur = lockStart + origCount
+                    composingCursorIndex = if (rawInput.isEmpty() && selectedSegments.isEmpty()) {
+                        null
+                    } else if (nextCur < rawInput.length) {
+                        nextCur
+                    } else {
+                        null
+                    }
+                    refresh()
+                    onStateChanged?.invoke()
+                    return
+                }
+                val newRaw = rawInput.removeRange(removeIdx, removeIdx + 1)
+                if (touchSamples.isNotEmpty()) {
+                    val shifted = mutableMapOf<Int, KeyTouchSample>()
+                    for ((k, v) in touchSamples) {
+                        if (k != removeIdx) {
+                            shifted[if (k > removeIdx) k - 1 else k] = v
+                        }
+                    }
+                    touchSamples.clear()
+                    touchSamples.putAll(shifted)
+                }
+                val updatedLocks = syllableLockSnapshots.mapNotNull { snap ->
+                    when {
+                        snap.prefixLength > removeIdx -> snap.copy(prefixLength = snap.prefixLength - 1)
+                        removeIdx < snap.prefixLength + snap.insertedLength -> null
+                        else -> snap
+                    }
+                }
+                syllableLockSnapshots.clear()
+                syllableLockSnapshots.addAll(updatedLocks)
+                rawInput = newRaw
+                val nextCur = cur - 1
+                composingCursorIndex = if (rawInput.isEmpty() && selectedSegments.isEmpty()) {
+                    null
+                } else if (nextCur < rawInput.length) {
+                    nextCur
+                } else {
+                    null
+                }
+                refresh()
+            } else if (selectedSegments.isNotEmpty()) {
+                val last = selectedSegments.last()
+                selectedSegments = selectedSegments.dropLast(1)
+                val snap = if (segmentSnapshots.isNotEmpty()) {
+                    segmentSnapshots.removeAt(segmentSnapshots.lastIndex)
+                } else {
+                    null
+                }
+                val restored = last.matchedInput
+                val shift = restored.length
+                restoreSyllableLocks(snap?.consumedLockSnapshots, shiftingExistingBy = shift)
+                val existingSamples = touchSamples.toMap()
+                rawInput = restored + rawInput
+                if (existingSamples.isNotEmpty() || snap?.removedTouchSamples?.isNotEmpty() == true) {
+                    touchSamples.clear()
+                    if (snap != null) touchSamples.putAll(snap.removedTouchSamples)
+                    for ((k, v) in existingSamples) {
+                        touchSamples[k + shift] = v
+                    }
+                }
+                composingCursorIndex = if (restored.length < rawInput.length) restored.length else null
+                refresh()
+            }
+            onStateChanged?.invoke()
+            return
+        }
+
         val lastSeg = selectedSegments.lastOrNull()
         val snap = segmentSnapshots.lastOrNull()
         val lockSnap = syllableLockSnapshots.lastOrNull()
@@ -461,9 +697,7 @@ class InputSession(
             segmentSnapshots.removeAt(segmentSnapshots.lastIndex)
             val restored = lastSeg.matchedInput
             val shift = restored.length
-            for (i in syllableLockSnapshots.indices) {
-                syllableLockSnapshots[i].prefixLength += shift
-            }
+            restoreSyllableLocks(snap.consumedLockSnapshots, shiftingExistingBy = shift)
             val existingSamples = touchSamples.toMap()
             rawInput = restored + rawInput
             if (existingSamples.isNotEmpty() || snap.removedTouchSamples.isNotEmpty()) {
@@ -490,9 +724,12 @@ class InputSession(
         } else if (selectedSegments.isNotEmpty()) {
             val last = selectedSegments.last()
             selectedSegments = selectedSegments.dropLast(1)
-            if (segmentSnapshots.isNotEmpty()) {
+            val poppedSnap = if (segmentSnapshots.isNotEmpty()) {
                 segmentSnapshots.removeAt(segmentSnapshots.lastIndex)
+            } else {
+                null
             }
+            restoreSyllableLocks(poppedSnap?.consumedLockSnapshots, shiftingExistingBy = last.matchedInput.length)
             rawInput = last.matchedInput
             refresh()
         } else {
@@ -502,45 +739,137 @@ class InputSession(
             }
             clearPredictions()
             lastCommittedTraditional = ""
-            output?.deleteBackward()
+            activeOutput?.deleteBackward()
             onDidDeleteCommittedCharacter?.invoke()
         }
         onStateChanged?.invoke()
     }
 
-    /** 按住空白鍵左右滑動時移動輸入框游標。 */
+    /** 當前內嵌組字狀態在指定方向（`< 0` 向左、`> 0` 向右）是否仍可移動組字光標。 */
+    fun canMoveComposingCursor(offset: Int): Boolean {
+        if (!isComposing || offset == 0) return false
+        return if (offset < 0) {
+            val cur = composingCursorIndex ?: rawInput.length
+            cur > 0 || selectedSegments.isNotEmpty()
+        } else {
+            composingCursorIndex != null
+        }
+    }
+
+    /**
+     * 按住空白鍵左右滑動時移動游標：
+     * - 組字中：在內嵌暫定文字（`markedText`）內左右移動光標，候選列即時調整為光標前方拼音的候選（絕不提前上屏）；
+     * - 非組字中：直接移動宿主輸入框游標。
+     */
     fun moveCursor(offset: Int): Boolean {
         if (offset == 0) return false
-        val canMove = isComposing || (output?.canMoveCursor(offset) == true)
-        if (!canMove) return false
         if (isComposing) {
-            commitBest()
+            isSelectingSyllable = false
+            highlightedSyllableIndex = 0
+            canUndoLastCommitMemory = false
+            var moved = false
+            val steps = abs(offset)
+            if (offset < 0) {
+                repeat(steps) {
+                    val cur = composingCursorIndex ?: rawInput.length
+                    if (cur > 0) {
+                        var next = cur - 1
+                        if (isTrailingApostropheOfLockedSyllable(next, rawInput) && next > 0) {
+                            next -= 1
+                        }
+                        composingCursorIndex = next
+                        moved = true
+                    } else if (selectedSegments.isNotEmpty()) {
+                        val last = selectedSegments.last()
+                        selectedSegments = selectedSegments.dropLast(1)
+                        val snap = if (segmentSnapshots.isNotEmpty()) {
+                            segmentSnapshots.removeAt(segmentSnapshots.lastIndex)
+                        } else {
+                            null
+                        }
+                        val restored = last.matchedInput
+                        val shift = restored.length
+                        restoreSyllableLocks(snap?.consumedLockSnapshots, shiftingExistingBy = shift)
+                        val existingSamples = touchSamples.toMap()
+                        rawInput = restored + rawInput
+                        if (existingSamples.isNotEmpty() || snap?.removedTouchSamples?.isNotEmpty() == true) {
+                            touchSamples.clear()
+                            if (snap != null) touchSamples.putAll(snap.removedTouchSamples)
+                            for ((k, v) in existingSamples) {
+                                touchSamples[k + shift] = v
+                            }
+                        }
+                        var landed = if (restored.length < rawInput.length) restored.length else max(0, restored.length - 1)
+                        if (restored.length == rawInput.length && landed > 0) {
+                            val isT9Like = (engine as? NaviLexiconEngine)?.options?.letterLayout == LetterLayout.T9 ||
+                                rawInput.any { it in '2'..'9' }
+                            if (isTrailingApostropheOfLockedSyllable(landed, rawInput) ||
+                                (rawInput[landed] == '\'' && rawInput[landed - 1].isLetter() && isT9Like)
+                            ) {
+                                landed -= 1
+                            }
+                        }
+                        composingCursorIndex = if (landed < rawInput.length) landed else null
+                        moved = true
+                    } else {
+                        return@repeat
+                    }
+                }
+            } else {
+                repeat(steps) {
+                    val cur = composingCursorIndex ?: return@repeat
+                    var next = cur + 1
+                    if (isTrailingApostropheOfLockedSyllable(cur, rawInput) && next < rawInput.length) {
+                        next += 1
+                    }
+                    if (isTrailingApostropheOfLockedSyllable(next, rawInput)) {
+                        next += 1
+                    }
+                    composingCursorIndex = if (next < rawInput.length) next else null
+                    moved = true
+                }
+            }
+            if (moved) {
+                refresh()
+                onStateChanged?.invoke()
+            }
+            return moved
         }
+        val out = activeOutput
+        if (out == null || !out.canMoveCursor(offset)) return false
         canUndoLastCommitMemory = false
         clearPredictions()
-        output?.adjustCursor(offset)
+        out.adjustCursor(offset)
         onStateChanged?.invoke()
         return true
     }
 
     fun select(candidate: Candidate) {
         ClipboardHistoryStore.shared.notifyTypingActivity()
-        val isMandarinLookupMode = (engine as? NaviLexiconEngine)?.options?.isMandarinReverseLookup ?: false
+        val isMandarinMode = (engine as? NaviLexiconEngine)?.options?.isMandarinMode ?: false
         if (!isComposing) {
-            output?.insert(candidate.text)
+            activeOutput?.insert(candidate.text)
             onDidCommitSegments?.invoke(listOf(candidate))
             if (candidate.isEmoji) {
                 candidates = candidates.filter { it.id != candidate.id }
+            } else if (candidate.kind == CandidateKind.English) {
+                canUndoLastCommitMemory = false
+                lastCommittedTraditional = ""
+                invalidatePendingLookup()
             } else {
                 recordCommittedTurn(
                     segments = listOf(candidate),
                     composed = null,
                     previousContext = lastCommittedTraditional.ifEmpty { null }
                 )
-                canUndoLastCommitMemory = true
-                lastCommittedTraditional = candidate.traditionalText
+                if (overrideOutput == null) {
+                    canUndoLastCommitMemory = true
+                    lastCommittedTraditional = candidate.traditionalText
+                } else {
+                    canUndoLastCommitMemory = false
+                }
                 invalidatePendingLookup()
-                if (!isMandarinLookupMode) {
+                if (overrideOutput == null) {
                     schedulePredictions(after = lastCommittedTraditional, removing = null)
                 }
             }
@@ -552,67 +881,88 @@ class InputSession(
             materializeSyllableLock(highlightedOpt)
         }
 
+        val activeSlice = effectiveLookupInput
         var c = candidate
-        if (c.matchedInput.isNotEmpty() && !rawInput.startsWith(c.matchedInput)) {
+        if (c.matchedInput.isNotEmpty() && !activeSlice.startsWith(c.matchedInput)) {
             ensureFreshCandidates()
-            c = candidates.firstOrNull { it.text == c.text && rawInput.startsWith(it.matchedInput) } ?: return
+            val updatedSlice = effectiveLookupInput
+            c = candidates.firstOrNull { it.text == c.text && updatedSlice.startsWith(it.matchedInput) } ?: return
         }
 
         val underlyingWord = candidates.firstOrNull { !it.isEmoji }?.traditionalText
         val prevScheduledCommit = lastCommittedTraditional.ifEmpty { null }
-        val consumed = min(c.matchedInput.length, rawInput.length)
+        val sliceLimit = composingCursorIndex?.let { min(max(it, 0), rawInput.length) } ?: rawInput.length
+        val consumed = min(c.matchedInput.length, sliceLimit)
 
         if (consumed >= rawInput.length) {
+            composingCursorIndex = null
             val allSegments = selectedSegments + c
             val finalText = allSegments.joinToString("") { it.text }
             val fullTraditional = allSegments.joinToString("") { it.traditionalText }
-            val contextWord = if (c.isEmoji) (underlyingWord ?: lastCommittedTraditional) else fullTraditional
+            val isPureEnglishCommit = allSegments.any { it.kind == CandidateKind.English } &&
+                allSegments.all { it.isEmoji || it.kind == CandidateKind.English }
+            val contextWord = if (isPureEnglishCommit || c.kind == CandidateKind.English) {
+                ""
+            } else if (c.isEmoji) {
+                underlyingWord ?: lastCommittedTraditional
+            } else {
+                fullTraditional
+            }
             touchSamples.clear()
-            lastCommittedTraditional = contextWord
+            if (overrideOutput == null) {
+                lastCommittedTraditional = contextWord
+            }
             commit(finalText)
             onDidCommitSegments?.invoke(allSegments)
 
-            val nonEmojiSegments = allSegments.filter { !it.isEmoji && it.matchedInput.isNotEmpty() }
-            val lexEngine = engine as? NaviLexiconEngine
-            val fullTradLen = fullTraditional.codePointLen()
-            var composedCandidate: Candidate? = null
-            if (!isMandarinLookupMode &&
-                allSegments.size >= 2 &&
-                fullTradLen in 2..5 &&
-                allSegments.none { it.isEmoji || it.kind != CandidateKind.Lexicon || it.reading.isEmpty() || it.containsFunctionWord } &&
-                allSegments.all { lexEngine?.isFunctionWordCluster(it.traditionalText) != true } &&
-                lexEngine?.isFunctionWordCluster(fullTraditional) != true
-            ) {
-                val fullInput = allSegments.joinToString("") { it.matchedInput }
-                val fullDisplayReading = allSegments.joinToString(" ") { it.reading }
-                val fullCanonicalReading = allSegments.joinToString(" ") { it.canonicalReading ?: it.reading }
-                val canonSylCount = fullCanonicalReading.split(" ").count { it.isNotEmpty() }
-                if (canonSylCount == fullTradLen) {
-                    composedCandidate = Candidate(
-                        text = finalText,
-                        traditionalText = fullTraditional,
-                        reading = fullDisplayReading,
-                        canonicalReading = fullCanonicalReading,
-                        containsFunctionWord = false,
-                        matchedInput = fullInput
+            if (isPureEnglishCommit) {
+                canUndoLastCommitMemory = false
+            } else {
+                val nonEmojiSegments = allSegments.filter {
+                    !it.isEmoji && it.matchedInput.isNotEmpty() && it.kind != CandidateKind.English
+                }
+                val lexEngine = engine as? NaviLexiconEngine
+                val expectedKind = if (isMandarinMode) CandidateKind.Mandarin else CandidateKind.Lexicon
+                val fullTradLen = fullTraditional.codePointLen()
+                var composedCandidate: Candidate? = null
+                if (allSegments.size >= 2 &&
+                    fullTradLen in 2..5 &&
+                    allSegments.none { it.isEmoji || it.kind != expectedKind || it.reading.isEmpty() || it.containsFunctionWord } &&
+                    allSegments.all { lexEngine?.isFunctionWordCluster(it.traditionalText) != true } &&
+                    lexEngine?.isFunctionWordCluster(fullTraditional) != true
+                ) {
+                    val fullInput = allSegments.joinToString("") { it.matchedInput }
+                    val fullDisplayReading = allSegments.joinToString(" ") { it.reading }
+                    val fullCanonicalReading = allSegments.joinToString(" ") { it.canonicalReading ?: it.reading }
+                    val canonSylCount = fullCanonicalReading.split(" ").count { it.isNotEmpty() }
+                    if (canonSylCount == fullTradLen) {
+                        composedCandidate = Candidate(
+                            text = finalText,
+                            traditionalText = fullTraditional,
+                            reading = fullDisplayReading,
+                            canonicalReading = fullCanonicalReading,
+                            containsFunctionWord = false,
+                            matchedInput = fullInput,
+                            kind = expectedKind
+                        )
+                    }
+                }
+                if (nonEmojiSegments.isNotEmpty() || composedCandidate != null) {
+                    recordCommittedTurn(
+                        segments = nonEmojiSegments,
+                        composed = composedCandidate,
+                        previousContext = prevScheduledCommit
+                    )
+                    canUndoLastCommitMemory = overrideOutput == null
+                } else {
+                    canUndoLastCommitMemory = false
+                }
+                if (overrideOutput == null && deferredCommitBuffer == null && lastCommittedTraditional.isNotEmpty()) {
+                    schedulePredictions(
+                        after = lastCommittedTraditional,
+                        removing = if (c.isEmoji) c.text else null
                     )
                 }
-            }
-            if (nonEmojiSegments.isNotEmpty() || composedCandidate != null) {
-                recordCommittedTurn(
-                    segments = nonEmojiSegments,
-                    composed = composedCandidate,
-                    previousContext = prevScheduledCommit
-                )
-                canUndoLastCommitMemory = true
-            } else {
-                canUndoLastCommitMemory = false
-            }
-            if (!isMandarinLookupMode && deferredCommitBuffer == null && lastCommittedTraditional.isNotEmpty()) {
-                schedulePredictions(
-                    after = lastCommittedTraditional,
-                    removing = if (c.isEmoji) c.text else null
-                )
             }
         } else {
             val removedSamples = mutableMapOf<Int, KeyTouchSample>()
@@ -629,18 +979,25 @@ class InputSession(
                 touchSamples.putAll(shifted)
             }
             rawInput = rawInput.substring(consumed)
-            val updatedLocks = syllableLockSnapshots.mapNotNull { lockItem ->
-                if (lockItem.prefixLength < consumed) null
-                else lockItem.copy(prefixLength = lockItem.prefixLength - consumed)
+            val consumedLocks = mutableListOf<LockedSyllableSnapshot>()
+            val remainingLocks = mutableListOf<LockedSyllableSnapshot>()
+            for (snap in syllableLockSnapshots) {
+                if (snap.prefixLength + snap.insertedLength <= consumed) {
+                    consumedLocks.add(snap)
+                } else if (snap.prefixLength >= consumed) {
+                    remainingLocks.add(snap.copy(prefixLength = snap.prefixLength - consumed))
+                }
             }
             syllableLockSnapshots.clear()
-            syllableLockSnapshots.addAll(updatedLocks)
+            syllableLockSnapshots.addAll(remainingLocks)
+            composingCursorIndex = null
             isSelectingSyllable = false
             highlightedSyllableIndex = 0
             segmentSnapshots.add(
                 SelectedSegmentSnapshot(
                     remainingInputCountAtSelection = rawInput.length,
-                    removedTouchSamples = removedSamples
+                    removedTouchSamples = removedSamples,
+                    consumedLockSnapshots = consumedLocks
                 )
             )
             selectedSegments = selectedSegments + c
@@ -649,18 +1006,37 @@ class InputSession(
         onStateChanged?.invoke()
     }
 
-    /** 空格：九鍵選拼音聚焦態下鎖定當前高亮讀音；一般組字中選首選；否則輸出空格。 */
+    /** 空格：九鍵選拼音聚焦態下鎖定當前高亮讀音；內嵌光標位於中間時選定光標前首選並跳回末尾；一般組字中選首選；否則輸出空格。 */
     fun space() {
         if (isComposing) {
             if (isSelectingSyllable && highlightedSyllableIndex in syllableOptions.indices) {
                 selectSyllableOption(syllableOptions[highlightedSyllableIndex])
                 return
             }
-            commitBest()
+            val cur = composingCursorIndex
+            if (cur != null) {
+                if (cur <= 0) {
+                    composingCursorIndex = null
+                    refresh()
+                    commitBest()
+                } else {
+                    ensureFreshCandidates()
+                    val first = candidates.firstOrNull { !it.isEmoji } ?: candidates.firstOrNull()
+                    if (first != null) {
+                        select(first)
+                        return
+                    } else {
+                        composingCursorIndex = null
+                        commitBest()
+                    }
+                }
+            } else {
+                commitBest()
+            }
         } else {
             canUndoLastCommitMemory = false
             clearPredictions()
-            output?.insert(" ")
+            activeOutput?.insert(" ")
             onDidInsertLiteral?.invoke(" ")
         }
         onStateChanged?.invoke()
@@ -670,9 +1046,12 @@ class InputSession(
     fun returnKey() {
         canUndoLastCommitMemory = false
         if (isComposing) {
+            composingCursorIndex = null
             val committedSegments = selectedSegments
             val literalTail = resolvedComposingRomanizationTail()
-            lastCommittedTraditional = ""
+            if (overrideOutput == null) {
+                lastCommittedTraditional = ""
+            }
             commit(preeditSelectedText + literalTail)
             if (committedSegments.isNotEmpty()) {
                 onDidCommitSegments?.invoke(committedSegments)
@@ -682,7 +1061,7 @@ class InputSession(
             }
         } else {
             clearPredictions()
-            output?.insert("\n")
+            activeOutput?.insert("\n")
             onDidInsertLiteral?.invoke("\n")
         }
         onStateChanged?.invoke()
@@ -692,19 +1071,23 @@ class InputSession(
     fun forceNewline() {
         canUndoLastCommitMemory = false
         if (isComposing) {
+            composingCursorIndex = null
             val committedSegments = selectedSegments
             val formattedRaw = resolvedComposingRomanizationTail()
             val literalTail = formattedRaw + "\n"
             val text = preeditSelectedText + formattedRaw + "\n"
-            lastCommittedTraditional = ""
+            if (overrideOutput == null) {
+                lastCommittedTraditional = ""
+            }
             reset()
-            if (isMarking || (output?.supportsMarkedText == true)) {
-                output?.setMarkedText(text)
-                output?.unmarkText()
+            if (isMarking || (activeOutput?.supportsMarkedText == true)) {
+                activeOutput?.setMarkedText(text)
+                activeOutput?.unmarkText()
                 isMarking = false
                 lastMarkedText = ""
+                lastMarkedCursorOffset = null
             } else {
-                output?.insert(text)
+                activeOutput?.insert(text)
             }
             if (committedSegments.isNotEmpty()) {
                 onDidCommitSegments?.invoke(committedSegments)
@@ -712,11 +1095,11 @@ class InputSession(
             onDidInsertLiteral?.invoke(literalTail)
         } else {
             clearPredictions()
-            if (output?.supportsMarkedText == true) {
-                output?.setMarkedText("\n")
-                output?.unmarkText()
+            if (activeOutput?.supportsMarkedText == true) {
+                activeOutput?.setMarkedText("\n")
+                activeOutput?.unmarkText()
             } else {
-                output?.insert("\n")
+                activeOutput?.insert("\n")
             }
             onDidInsertLiteral?.invoke("\n")
         }
@@ -731,9 +1114,40 @@ class InputSession(
         onStateChanged?.invoke()
     }
 
+    /** 長按候選詞彈出「刪脫」並確認：從用戶打字記憶移除該自組詞，並立即刷新當前候選列表。 */
+    fun deleteUserMemoryCandidate(candidate: Candidate) {
+        if (!candidate.isUserMemory) return
+        lookupBox.clearPrefetch()
+        candidates = candidates.filter { it.id != candidate.id }
+        if (usesAsyncLookup) {
+            val capturedInput = rawInput
+            val currentEngine = engine
+            val box = lookupBox
+            engineQueue.execute {
+                try {
+                    box.clearPrefetch()
+                    currentEngine.removeUserMemoryCandidate(candidate)
+                    dispatchToUI {
+                        if (isComposing && rawInput == capturedInput) {
+                            refresh()
+                            onStateChanged?.invoke()
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } else {
+            engine.removeUserMemoryCandidate(candidate)
+            if (isComposing) {
+                refresh()
+            }
+        }
+        onStateChanged?.invoke()
+    }
+
     /** 字元鍵按下瞬間預熱背景查詞快取。 */
     fun prefetchLookup(appending: String, touchSample: KeyTouchSample? = null) {
-        if (!usesAsyncLookup || appending.isEmpty()) return
+        if (!usesAsyncLookup || appending.isEmpty() || composingCursorIndex != null) return
         val prospectiveInput = rawInput + appending
         val limit = candidateLimit
         val context = activeComposingContext
@@ -798,6 +1212,7 @@ class InputSession(
     fun reset() {
         invalidatePendingLookup()
         lookupBox.clearPrefetch()
+        composingCursorIndex = null
         rawInput = ""
         segmentSnapshots.clear()
         syllableLockSnapshots.clear()
@@ -808,8 +1223,15 @@ class InputSession(
         isSelectingSyllable = false
         highlightedSyllableIndex = 0
         preeditReading = ""
-        isMarking = false
-        lastMarkedText = ""
+        onStateChanged?.invoke()
+    }
+
+    /** 清空當前組字狀態與內嵌暫定文字（不提交上屏），供切換輸入模式或開關詞典搜尋欄時安全重設。 */
+    fun clearComposing() {
+        touchSamples.clear()
+        canUndoLastCommitMemory = false
+        reset()
+        clearMarkedText()
         onStateChanged?.invoke()
     }
 
@@ -817,6 +1239,7 @@ class InputSession(
     fun handleExternalHostClear() {
         isMarking = false
         lastMarkedText = ""
+        lastMarkedCursorOffset = null
         deferredCommitBuffer = null
         canUndoLastCommitMemory = false
         lastCommittedTraditional = ""
@@ -878,6 +1301,25 @@ class InputSession(
             }
         } else {
             currentEngine.flushMemory()
+        }
+    }
+
+    /** 安全刷寫尚未落盤的打字記憶並於同一串行佇列依序關閉引擎連線（供預覽頁面或服務銷毀時調用，避免與佇列中寫入競爭）。 */
+    fun closeEngineSafely() {
+        val currentEngine = engine
+        engine = EmptyBootstrapEngine
+        if (usesAsyncLookup) {
+            engineQueue.execute {
+                try {
+                    currentEngine.flushMemory()
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { (currentEngine as? AutoCloseable)?.close() }
+                }
+            }
+        } else {
+            runCatching { currentEngine.flushMemory() }
+            runCatching { (currentEngine as? AutoCloseable)?.close() }
         }
     }
 
@@ -957,6 +1399,10 @@ class InputSession(
     }
 
     private fun commitBest() {
+        if (composingCursorIndex != null) {
+            composingCursorIndex = null
+            refresh()
+        }
         ensureFreshCandidates()
         val first = candidates.firstOrNull { !it.isEmoji } ?: candidates.firstOrNull()
         if (first != null) {
@@ -1007,13 +1453,85 @@ class InputSession(
 
     private fun flushOutput(text: String) {
         if (isMarking) {
-            output?.setMarkedText(text)
-            output?.unmarkText()
+            activeOutput?.setMarkedText(text)
+            activeOutput?.unmarkText()
             isMarking = false
             lastMarkedText = ""
+            lastMarkedCursorOffset = null
         } else if (text.isNotEmpty()) {
-            output?.insert(text)
+            activeOutput?.insert(text)
         }
+    }
+
+    /** 根據光標前方查詢所得的分詞字串（`headPreedit`）合成完整顯示用 `preeditReading`。 */
+    private fun updateDisplayPreedit(headPreedit: String?) {
+        if (rawInput.isEmpty()) {
+            preeditReading = ""
+            return
+        }
+        val cur = composingCursorIndex
+        if (cur != null) {
+            val clamped = min(max(cur, 0), rawInput.length)
+            if (clamped <= 0) {
+                preeditReading = if (usesAsyncLookup) {
+                    engine.fastPreeditDisplay(rawInput)
+                } else {
+                    engine.preeditDisplay(rawInput)
+                }
+                return
+            }
+            if (clamped < rawInput.length) {
+                val headRaw = rawInput.substring(0, clamped)
+                val tailRaw = rawInput.substring(clamped)
+                val resolvedHead = headPreedit ?: if (usesAsyncLookup) {
+                    engine.fastPreeditDisplay(headRaw)
+                } else {
+                    engine.preeditDisplay(headRaw)
+                }
+                val resolvedTail = if (usesAsyncLookup) {
+                    engine.fastPreeditDisplay(tailRaw)
+                } else {
+                    engine.preeditDisplay(tailRaw)
+                }
+                val sep = if (resolvedHead.isEmpty() || resolvedTail.isEmpty() || resolvedHead.endsWith('\'')) "" else " "
+                preeditReading = resolvedHead + sep + resolvedTail
+                return
+            }
+        }
+        val queryInput = effectiveLookupInput
+        preeditReading = headPreedit ?: if (usesAsyncLookup) {
+            engine.fastPreeditDisplay(queryInput)
+        } else {
+            engine.preeditDisplay(queryInput)
+        }
+    }
+
+    private fun currentMarkedCursorUTF16Offset(text: String): Int? {
+        val cur = composingCursorIndex ?: return null
+        val clamped = min(max(cur, 0), rawInput.length)
+        if (clamped <= 0) {
+            return preeditSelectedText.length
+        }
+        if (clamped >= rawInput.length) {
+            return null
+        }
+        val headRaw = rawInput.substring(0, clamped)
+        val tailRaw = rawInput.substring(clamped)
+        val tailDisplay = if (usesAsyncLookup) {
+            engine.fastPreeditDisplay(tailRaw)
+        } else {
+            engine.preeditDisplay(tailRaw)
+        }
+        if (tailDisplay.isNotEmpty() && preeditReading.endsWith(tailDisplay)) {
+            var headLen = preeditReading.length - tailDisplay.length
+            if (headLen > 0 && preeditReading[headLen - 1] == ' ') {
+                headLen -= 1
+            }
+            val headPart = preeditReading.substring(0, max(0, headLen))
+            return min((preeditSelectedText + headPart).length, text.length)
+        }
+        val fallbackHead = engine.fastPreeditDisplay(headRaw)
+        return min((preeditSelectedText + fallbackHead).length, text.length)
     }
 
     private fun refresh() {
@@ -1029,16 +1547,20 @@ class InputSession(
         }
 
         val queryInput = effectiveLookupInput
+        if (queryInput.isEmpty()) {
+            updateDisplayPreedit(headPreedit = "")
+            syncMarkedText()
+            candidates = emptyList()
+            applySyllableOptions(emptyList())
+            appliedGeneration = lookupGeneration
+            return
+        }
         val preservesSyllableBar = activeHighlightedSyllableOption != null
-        val querySamples: Map<Int, KeyTouchSample> = if (preservesSyllableBar) emptyMap() else touchSamples
+        val querySamples = effectiveTouchSamples
         val context = activeComposingContext
         val hit = lookupBox.matchingPrefetch(queryInput, candidateLimit, querySamples, context)
         if (hit != null) {
-            preeditReading = hit.preedit ?: if (usesAsyncLookup) {
-                engine.fastPreeditDisplay(queryInput)
-            } else {
-                engine.preeditDisplay(queryInput)
-            }
+            updateDisplayPreedit(headPreedit = hit.preedit)
             syncMarkedText()
             candidates = hit.candidates
             if (!preservesSyllableBar) {
@@ -1048,11 +1570,7 @@ class InputSession(
             return
         }
 
-        preeditReading = if (usesAsyncLookup) {
-            engine.fastPreeditDisplay(queryInput)
-        } else {
-            engine.preeditDisplay(queryInput)
-        }
+        updateDisplayPreedit(headPreedit = null)
         syncMarkedText()
 
         if (usesAsyncLookup) {
@@ -1064,14 +1582,23 @@ class InputSession(
 
     private fun applyLookupNow() {
         val queryInput = effectiveLookupInput
+        if (queryInput.isEmpty()) {
+            candidates = emptyList()
+            applySyllableOptions(emptyList())
+            appliedGeneration = lookupGeneration
+            return
+        }
         val preservesSyllableBar = activeHighlightedSyllableOption != null
-        val snapshotSamples: Map<Int, KeyTouchSample> = if (preservesSyllableBar) emptyMap() else touchSamples.toMap()
+        val snapshotSamples = effectiveTouchSamples
         val context = activeComposingContext
         val result = lookupBox.matchingPrefetch(queryInput, candidateLimit, snapshotSamples, context)
             ?: engine.lookupCandidatesTouchSamples(queryInput, candidateLimit, snapshotSamples, context)
-        if (result.preedit != null && rawInput.isNotEmpty() && result.preedit != preeditReading) {
-            preeditReading = result.preedit
-            syncMarkedText()
+        if (result.preedit != null && rawInput.isNotEmpty()) {
+            val prev = preeditReading
+            updateDisplayPreedit(headPreedit = result.preedit)
+            if (preeditReading != prev) {
+                syncMarkedText()
+            }
         }
         candidates = result.candidates
         if (!preservesSyllableBar) {
@@ -1104,9 +1631,12 @@ class InputSession(
 
     @Synchronized
     private fun applyLookupResult(result: LookupResult, generation: Int) {
-        if (result.preedit != null && rawInput.isNotEmpty() && result.preedit != preeditReading) {
-            preeditReading = result.preedit
-            syncMarkedText()
+        if (result.preedit != null && rawInput.isNotEmpty()) {
+            val prev = preeditReading
+            updateDisplayPreedit(headPreedit = result.preedit)
+            if (preeditReading != prev) {
+                syncMarkedText()
+            }
         }
         candidates = result.candidates
         if (activeHighlightedSyllableOption == null) {
@@ -1116,6 +1646,7 @@ class InputSession(
     }
 
     private fun recordCommittedTurn(segments: List<Candidate>, composed: Candidate?, previousContext: String?) {
+        if (overrideOutput != null) return
         val currentEngine = engine
         lookupBox.clearPrefetch()
         if (!usesAsyncLookup) {
@@ -1133,6 +1664,7 @@ class InputSession(
     }
 
     private fun undoLastCommittedMemory() {
+        if (overrideOutput != null) return
         val currentEngine = engine
         lookupBox.clearPrefetch()
         if (!usesAsyncLookup) {
@@ -1185,12 +1717,11 @@ class InputSession(
     }
 
     private fun scheduleLookup() {
-        val preservesSyllableBar = activeHighlightedSyllableOption != null
         lookupBox.setPendingQuery(
             generation = lookupGeneration,
             input = effectiveLookupInput,
             limit = candidateLimit,
-            samples = if (preservesSyllableBar) emptyMap() else touchSamples.toMap(),
+            samples = effectiveTouchSamples,
             context = activeComposingContext
         )
         if (lookupInFlight) return
@@ -1239,25 +1770,28 @@ class InputSession(
     }
 
     private fun syncMarkedText() {
-        val out = output ?: return
+        val targetOutput = activeOutput ?: return
         if (!isComposing) {
             clearMarkedText()
-        } else if (usesInlinePreedit && out.supportsMarkedText) {
+        } else if (usesInlinePreedit && targetOutput.supportsMarkedText) {
             val text = inlinePreeditText
-            if (!isMarking || text != lastMarkedText) {
-                out.setMarkedText(text)
+            val cursorOffset = currentMarkedCursorUTF16Offset(text)
+            if (!isMarking || text != lastMarkedText || cursorOffset != lastMarkedCursorOffset) {
+                targetOutput.setMarkedText(text, selectedUTF16Offset = cursorOffset)
                 isMarking = true
                 lastMarkedText = text
+                lastMarkedCursorOffset = cursorOffset
             }
         }
     }
 
     private fun clearMarkedText() {
         if (!isMarking) return
-        output?.setMarkedText("")
-        output?.unmarkText()
+        activeOutput?.setMarkedText("")
+        activeOutput?.unmarkText()
         isMarking = false
         lastMarkedText = ""
+        lastMarkedCursorOffset = null
     }
 }
 

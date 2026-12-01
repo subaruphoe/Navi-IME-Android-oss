@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Rect
 import org.noadiah.navi.open.core.Candidate
+import org.noadiah.navi.open.core.CandidateDeleteMenuState
 import org.noadiah.navi.open.core.ClipboardHistoryStore
 import org.noadiah.navi.open.core.ClipboardItem
 import org.noadiah.navi.open.core.EngineOptions
@@ -402,10 +403,22 @@ class KeyboardViewModel(
             return controller.englishMode
         }
 
+    val isMandarinMode: Boolean
+        get() {
+            stateTick
+            return controller.isMandarinMode
+        }
+
     val isMandarinReverseLookup: Boolean
         get() {
             stateTick
             return controller.isMandarinReverseLookup
+        }
+
+    val showWuReadingInMandarin: Boolean
+        get() {
+            stateTick
+            return controller.showWuReadingInMandarin
         }
 
     val isInlineDictionarySearchActive: Boolean
@@ -413,6 +426,69 @@ class KeyboardViewModel(
             stateTick
             return controller.isInlineDictionarySearchActive
         }
+
+    val dictionaryMarkedText: String
+        get() {
+            stateTick
+            return controller.dictionaryMarkedText
+        }
+
+    val spaceModeBadgeText: String
+        get() {
+            stateTick
+            return controller.spaceModeBadgeText
+        }
+
+    val spaceModeFlashText: String?
+        get() {
+            stateTick
+            return controller.spaceModeFlashText
+        }
+
+    val spaceModeFlashOpacity: Float
+        get() {
+            stateTick
+            return controller.spaceModeFlashOpacity
+        }
+
+    val spaceModeFlashToken: Int
+        get() {
+            stateTick
+            return controller.spaceModeFlashToken
+        }
+
+    val isTrackpadMode: Boolean
+        get() {
+            stateTick
+            return controller.isTrackpadMode
+        }
+
+    val candidateDeleteMenu: CandidateDeleteMenuState?
+        get() {
+            stateTick
+            return controller.candidateDeleteMenu
+        }
+
+    fun presentCandidateDeleteMenu(candidate: Candidate, anchor: Rect) {
+        controller.presentCandidateDeleteMenu(
+            candidate = candidate,
+            leftPx = anchor.left,
+            topPx = anchor.top,
+            widthPx = anchor.width,
+            heightPx = anchor.height
+        )
+        stateTick += 1
+    }
+
+    fun dismissCandidateDeleteMenu() {
+        controller.dismissCandidateDeleteMenu()
+        stateTick += 1
+    }
+
+    fun confirmDeleteUserMemoryCandidate() {
+        controller.confirmDeleteUserMemoryCandidate()
+        stateTick += 1
+    }
 
     val committedReverseLookupBlocks: List<ReverseLookupBlock>
         get() {
@@ -722,6 +798,12 @@ class KeyboardViewModel(
             stateTick += 1
         }
 
+    val effectiveLetterLayout: LetterLayout
+        get() {
+            stateTick
+            return controller.effectiveLetterLayout
+        }
+
     var returnKeyKind: ReturnKeyKind
         get() {
             stateTick
@@ -973,8 +1055,21 @@ class KeyboardViewModel(
         stateTick += 1
     }
 
+    fun toggleMandarinMode() {
+        variantMenu = null
+        controller.toggleMandarinMode()
+        stateTick += 1
+    }
+
     fun activateMandarinReverseLookup() {
+        variantMenu = null
         controller.activateMandarinReverseLookup()
+        stateTick += 1
+    }
+
+    fun handleKeyboardWillDisappear() {
+        variantMenu = null
+        controller.handleKeyboardWillDisappear()
         stateTick += 1
     }
 
@@ -1048,8 +1143,10 @@ class KeyboardViewModel(
         val store = NaviSettingsStore.defaults
         val loadedOptions = EngineOptions.load(store)
         controller.reloadPreferences(store)
-        val preserveReverse = controller.isMandarinReverseLookup && controller.activePanel == ToolbarPanel.DICTIONARY
+        val preserveMandarin = controller.isMandarinMode
         val resolvedOutputScript = controller.script
+        val resolvedLayout = controller.effectiveLetterLayout
+        val resolvedEnhanced = controller.effectiveEnhancedTypoCorrection
         controller.session.updateEngineOptions { opts ->
             opts.scheme = loadedOptions.scheme
             opts.checkedToneCoda = loadedOptions.checkedToneCoda
@@ -1062,11 +1159,12 @@ class KeyboardViewModel(
             opts.accent = loadedOptions.accent.copy()
             opts.preferredVariants = loadedOptions.preferredVariants
             opts.enabledDomains = loadedOptions.enabledDomains
-            opts.letterLayout = loadedOptions.letterLayout
-            opts.enhancedTypoCorrection = loadedOptions.usesEnhancedTypoCorrection
+            opts.letterLayout = resolvedLayout
+            opts.enhancedTypoCorrection = resolvedEnhanced
             opts.toneKeyEnabled = loadedOptions.toneKeyEnabled
             opts.strictToneInput = loadedOptions.strictToneInput
-            opts.isMandarinReverseLookup = preserveReverse
+            opts.isMandarinMode = preserveMandarin
+            opts.showWuReadingInMandarin = loadedOptions.showWuReadingInMandarin
         }
         val inline = store.getBoolean(NaviSettingsKey.INLINE_PREEDIT, true)
         controller.session.usesInlinePreedit = inline

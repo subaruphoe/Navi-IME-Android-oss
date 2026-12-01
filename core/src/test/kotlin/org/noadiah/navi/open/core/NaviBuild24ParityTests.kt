@@ -4,6 +4,7 @@ import java.io.File
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -151,8 +152,12 @@ class NaviBuild24ParityTests {
         assertEquals(1, controller.committedReverseLookupBlocks.size)
         assertEquals("喜", controller.committedReverseLookupBlocks[0].text)
 
-        // 再次點擊詞典工具鈕關閉反查並恢復吳語輸入模式
+        // 再次點擊詞典工具鈕僅收起詞典面板，普通話雙軌模式保持獨立；點擊工具列普通話切換鈕恢復滬語輸入模式
         controller.togglePanel(ToolbarPanel.DICTIONARY)
+        assertEquals(null, controller.activePanel)
+        assertTrue(controller.isMandarinMode)
+        controller.toggleMandarinMode()
+        assertFalse(controller.isMandarinMode)
         assertFalse(controller.isMandarinReverseLookup)
         assertFalse(engine.options.isMandarinReverseLookup)
     }
@@ -164,34 +169,43 @@ class NaviBuild24ParityTests {
         val session = InputSession(engine = engine, output = out)
         val controller = KeyboardController(session = session)
 
-        // 1. 打開內嵌詞典並輸入拼音查詢
+        // 1. 打開內嵌詞典並輸入拼音查詢（上海話模式下透過 overrideOutput 框內組字）
         controller.togglePanel(ToolbarPanel.DICTIONARY)
         assertEquals(ToolbarPanel.DICTIONARY, controller.activePanel)
         assertEquals("", controller.dictionaryQuery)
+        assertEquals("", controller.dictionaryMarkedText)
 
         for (c in "nonhau") {
             val tok = controller.pressBegan(KeyAction.CharacterKey(c.toString()))
             controller.pressEnded(tok, KeyAction.CharacterKey(c.toString()))
         }
-        assertEquals("nonhau", controller.dictionaryQuery)
+        assertEquals("non hau", controller.dictionaryMarkedText)
+        assertEquals("", controller.dictionaryQuery)
         assertTrue(controller.dictionaryResults.any { it.text == "儂好" })
 
-        // 2. 關閉詞典後，輸入框為空時再次打開：應自動清空，不殘留上次查詢的 "nonhau"
+        // 2. 關閉詞典後，輸入框為空時再次打開：應自動清空，不殘留上次組字與查詢
         controller.togglePanel(ToolbarPanel.DICTIONARY)
         assertEquals(null, controller.activePanel)
         assertEquals("", controller.dictionaryQuery)
+        assertEquals("", controller.dictionaryMarkedText)
 
         controller.togglePanel(ToolbarPanel.DICTIONARY)
         assertEquals(ToolbarPanel.DICTIONARY, controller.activePanel)
         assertEquals("", controller.dictionaryQuery)
+        assertEquals("", controller.dictionaryMarkedText)
 
-        // 3. 再查一次並用 Return 鍵關閉面板；當輸入框有上下文時重開應自動提取上下文，清空輸入框再重開則回到空白
+        // 3. 框內選詞上屏進搜尋欄後關閉面板；當宿主輸入框有上下文時重開應自動提取上下文，清空輸入框再重開則回到空白
         for (c in "zaonhe") {
             val tok = controller.pressBegan(KeyAction.CharacterKey(c.toString()))
             controller.pressEnded(tok, KeyAction.CharacterKey(c.toString()))
         }
-        assertEquals("zaonhe", controller.dictionaryQuery)
-        controller.handle(KeyAction.ReturnKey)
+        assertEquals("zaon he", controller.dictionaryMarkedText)
+        val shCand = session.candidates.firstOrNull { it.traditionalText == "上海" }
+        assertNotNull(shCand)
+        controller.select(shCand!!)
+        assertEquals("上海", controller.dictionaryQuery)
+        assertEquals("", controller.dictionaryMarkedText)
+        controller.togglePanel(ToolbarPanel.DICTIONARY)
         assertEquals(null, controller.activePanel)
         assertEquals("", controller.dictionaryQuery)
 
@@ -212,34 +226,36 @@ class NaviBuild24ParityTests {
         val session = InputSession(engine = engine, output = out)
         val controller = KeyboardController(session = session)
 
-        // 1. 打開詞典並進入普通話反查模式
-        controller.togglePanel(ToolbarPanel.DICTIONARY)
+        // 1. 進入普通話雙軌模式並打開詞典積木面板
         controller.activateMandarinReverseLookup()
-        assertTrue(controller.isMandarinReverseLookup)
-        assertTrue(engine.options.isMandarinReverseLookup)
+        controller.togglePanel(ToolbarPanel.DICTIONARY)
+        assertTrue(controller.isMandarinMode)
+        assertTrue(engine.options.isMandarinMode)
         for (c in "xihuan") session.type(c.toString())
         assertTrue(session.candidates.any { it.text == "喜歡" })
 
-        // 2. 模擬 Android 按系統返回鍵收起鍵盤（resetTransientStateOnHide）
+        // 2. 模擬 Android 按系統返回鍵收起鍵盤（resetTransientStateOnHide）：清理臨時面板與組字，保持獨立普通話雙軌狀態
         session.reset()
         controller.resetTransientStateOnHide()
         assertEquals(null, controller.activePanel)
-        assertFalse(controller.isMandarinReverseLookup)
-        assertFalse(engine.options.isMandarinReverseLookup)
+        assertNull(session.overrideOutput)
         assertEquals("", controller.dictionaryQuery)
+        assertTrue(controller.isMandarinMode)
 
-        // 3. 重新喚起鍵盤打上海話拼音，確認已回到正常滬語模式而非卡在漢語拼音模式
+        // 3. 切回上海話模式後打上海話拼音，確認回到正常滬語模式且詞典 overrideOutput 已徹底釋放
+        controller.deactivateMandarinReverseLookup()
+        assertFalse(controller.isMandarinMode)
+        assertFalse(engine.options.isMandarinMode)
         for (c in "nonhau") session.type(c.toString())
         assertEquals("儂好", session.candidates.firstOrNull()?.text)
 
-        // 4. 直接關閉 activePanel 亦必須同步退出反查模式
+        // 4. 上海話模式下打開詞典掛載 overrideOutput，按系統返回鍵收起鍵盤時必須安全卸載 overrideOutput
         session.reset()
         controller.togglePanel(ToolbarPanel.DICTIONARY)
-        controller.activateMandarinReverseLookup()
-        assertTrue(controller.isMandarinReverseLookup)
-        controller.activePanel = null
-        assertFalse(controller.isMandarinReverseLookup)
-        assertFalse(engine.options.isMandarinReverseLookup)
+        assertNotNull(session.overrideOutput)
+        controller.resetTransientStateOnHide()
+        assertEquals(null, controller.activePanel)
+        assertNull(session.overrideOutput)
     }
 
     @Test
@@ -442,5 +458,55 @@ class NaviBuild24ParityTests {
             assertEquals(353, KaomojiLibrary.candidates.size)
             assertEquals(353, KaomojiLibrary.candidates.map { it.id }.toSet().size)
         }
+    }
+    @Test
+    fun enhancedTypoDoesNotHijackSingleCharPrefixesAndBiqBeqEqualWeights() {
+        val dvorakOpts = EngineOptions(
+            enhancedTypoCorrection = true,
+            letterLayout = LetterLayout.DVORAK
+        )
+        val engine = makeEngine(dvorakOpts)
+        val out = BufferTextOutput()
+        val session = InputSession(engine = engine, output = out).apply {
+            candidateLimit = 300
+        }
+
+        // 1. Dvorak 下打 phuin（想分段選詞庫外「破音」）：單字前綴候選必須全為合法原音節 phu（破、普、鋪…），絕不被 phe 劫持
+        for (c in "phuin") session.type(c.toString())
+        val singleCharPrefixes = session.candidates.filter { !it.isEmoji && it.text.codePointLen() == 1 }
+        assertTrue(singleCharPrefixes.isNotEmpty())
+        assertEquals("破", singleCharPrefixes.first().traditionalText)
+        assertTrue(singleCharPrefixes.all { it.matchedInput == "phu" && it.reading == "phu" })
+        assertFalse(singleCharPrefixes.any { it.traditionalText == "呸" || it.traditionalText == "沛" || it.traditionalText == "胚" })
+
+        // 分段選「破＋音」記牢自組詞「破音」後，重打 phuin 直接居首，不被「配音」搶位
+        val phuPo = singleCharPrefixes.first { it.traditionalText == "破" }
+        session.select(phuPo)
+        assertEquals("in", session.rawInput)
+        val inYin = session.candidates.first { it.traditionalText == "音" }
+        session.select(inYin)
+        assertEquals("破音", out.text)
+
+        for (c in "phuin") session.type(c.toString())
+        assertEquals("破音", session.candidates.firstOrNull()?.traditionalText)
+        session.reset()
+
+        // 2. 普通話反查打 tuguo：單字前綴維持字面 tu，不被 ru 劫持
+        engine.options = engine.options.copy(
+            letterLayout = LetterLayout.QWERTY,
+            isMandarinReverseLookup = true
+        )
+        val mdRes = engine.lookup("tuguo", limit = 300)
+        val mdSingles = mdRes.candidates.filter { !it.isEmoji && it.text.codePointLen() == 1 }
+        assertTrue(mdSingles.isNotEmpty())
+        assertTrue(mdSingles.all { it.matchedInput == "tu" && it.reading == "tu" })
+        assertFalse(mdSingles.any { it.traditionalText == "如" || it.traditionalText == "乳" })
+
+        // 3. 「鼻」biq / beq 與「鼻頭」biq deu / beq deu 等權重（100）
+        engine.options = EngineOptions(accent = AccentOptions.middleStyle, distinguishesTsiedoe = true)
+        assertEquals("鼻頭", engine.candidates("biqdeu", limit = 5).firstOrNull()?.text)
+        assertEquals("鼻頭", engine.candidates("beqdeu", limit = 5).firstOrNull()?.text)
+        assertTrue(engine.candidates("biq", limit = 5).any { it.text == "鼻" })
+        assertTrue(engine.candidates("beq", limit = 5).any { it.text == "鼻" })
     }
 }

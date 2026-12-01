@@ -481,6 +481,66 @@ class UserMemoryStore(
         }
     }
 
+    /** 按繁體詞條文字（及可選規範讀音）刪除已記憶的自組詞（跨拼音方案與九鍵通用，無需知曉原錄入鍵）。 */
+    fun removeLearnedEntries(
+        text: String,
+        canonicalReading: String? = null,
+        persistAsync: Boolean = true
+    ): Boolean {
+        if (text.isEmpty()) return false
+        val normalizedReading = canonicalReading?.trim() ?: ""
+        var changed = false
+        lock.withLock {
+            val hasExactReadingMatch = normalizedReading.isNotEmpty() && payload.unigrams.values.any { list ->
+                list.any { it.text == text && it.reading == normalizedReading }
+            }
+            val emptyKeys = mutableListOf<String>()
+            for ((key, list) in payload.unigrams) {
+                val removed = if (hasExactReadingMatch) {
+                    list.removeAll { it.text == text && it.reading == normalizedReading }
+                } else {
+                    list.removeAll { it.text == text }
+                }
+                if (removed) {
+                    changed = true
+                    if (list.isEmpty()) {
+                        emptyKeys.add(key)
+                    }
+                }
+            }
+            for (k in emptyKeys) {
+                payload.unigrams.remove(k)
+            }
+            if (changed) {
+                val prefTarget = "text:$text"
+                val emptyPrefKeys = mutableListOf<String>()
+                for ((selKey, targets) in payload.selectionPrefs) {
+                    if (targets.remove(prefTarget) != null && targets.isEmpty()) {
+                        emptyPrefKeys.add(selKey)
+                    }
+                }
+                for (sk in emptyPrefKeys) {
+                    payload.selectionPrefs.remove(sk)
+                }
+                payload.revision += 1
+                mutationGeneration += 1L
+                lastUndoSnapshot = null
+                rebuildCoinedCacheLocked()
+                isDirty = true
+                pendingSave?.cancel(false)
+                pendingSave = null
+            }
+        }
+        if (changed) {
+            if (persistAsync) {
+                flushAsync()
+            } else {
+                persistIfNeeded()
+            }
+        }
+        return changed
+    }
+
     /** 原子記錄單輪上屏產生的自組詞、上下文搭配與選詞動態偏好，並建立單步反悔快照。 */
     fun recordTurn(
         coinedWord: Triple<String, String, String>?,
@@ -493,8 +553,8 @@ class UserMemoryStore(
         }
         val validBigrams = bigrams.filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
         val validSelections = selectionPrefs.mapNotNull { (rawKey, target) ->
-            val k = normalizeKey(rawKey)
-            if (k.isNotEmpty() && k.length <= 16 && target.isNotEmpty() && target.length <= 24) {
+            val k = normalizeSelectionKey(rawKey)
+            if (k.isNotEmpty() && k.length <= 28 && target.isNotEmpty() && target.codePointLen() <= 24) {
                 k to target
             } else {
                 null
@@ -616,7 +676,7 @@ class UserMemoryStore(
             if (validSelections.isNotEmpty()) {
                 pruneSelectionPrefsIfNeededLocked()
             }
-            markDirtyLocked()
+            markDirtyLocked(fastSave = unigramsMutated)
         }
     }
 
@@ -683,9 +743,10 @@ class UserMemoryStore(
         true
     }
 
-    private fun schedulePendingSaveLocked() {
+    private fun schedulePendingSaveLocked(fastSave: Boolean = false) {
         pendingSave?.cancel(false)
-        val delayMs = max(1L, (saveDelay * 1000.0).toLong())
+        val effectiveSec = if (fastSave) min(saveDelay, 1.2) else saveDelay
+        val delayMs = max(1L, (effectiveSec * 1000.0).toLong())
         pendingSave = saveScheduler.schedule(
             Runnable { flush() },
             delayMs,
@@ -693,10 +754,10 @@ class UserMemoryStore(
         )
     }
 
-    private fun markDirtyLocked() {
+    private fun markDirtyLocked(fastSave: Boolean = false) {
         mutationGeneration += 1L
         isDirty = true
-        schedulePendingSaveLocked()
+        schedulePendingSaveLocked(fastSave = fastSave)
     }
 
     /** 用戶正在敲擊字母組字時調用：以非阻塞 `tryLock()` 順延尚未觸發的保底存檔計時器。 */
@@ -742,7 +803,7 @@ class UserMemoryStore(
 
     /** 查詢指定輸入鍵下各選詞目標的動態個人加分（僅用於整串候選排序，不污染底層 Viterbi 對數機率）。 */
     fun selectionPreferenceBoosts(input: String): Map<String, Int> {
-        val key = normalizeKey(input)
+        val key = normalizeSelectionKey(input)
         if (key.isEmpty()) return emptyMap()
         return lock.withLock {
             val targetMap = payload.selectionPrefs[key]
@@ -1273,8 +1334,51 @@ class UserMemoryStore(
             }
         }
 
-        fun normalizeKey(input: String): String =
-            input.lowercase().filter { it in 'a'..'z' }
+        fun normalizeKey(input: String): String {
+            val lower = input.trim().lowercase()
+            if (lower.startsWith("t9:") || lower.startsWith("mdt9:")) {
+                return ""
+            }
+            if (lower.startsWith("md:")) {
+                val suffix = lower.drop(3).filter { it in 'a'..'z' }
+                return if (suffix.isEmpty()) "" else "md:$suffix"
+            }
+            return lower.filter { it in 'a'..'z' }
+        }
+
+        fun normalizeSelectionKey(input: String): String {
+            val lower = input.trim().lowercase()
+            if (lower.startsWith("lx:[")) {
+                val suffix = lower.drop(3).filter {
+                    it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '[' || it == ']'
+                }.take(24)
+                return "lx:$suffix"
+            }
+            if (lower.startsWith("mdt9:")) {
+                val suffix = lower.drop(5).filter {
+                    it in 'a'..'z' || it in '2'..'9'
+                }.take(20)
+                return if (suffix.isEmpty()) "" else "mdt9:$suffix"
+            }
+            if (lower.startsWith("md:")) {
+                val suffix = lower.drop(3).filter {
+                    it in 'a'..'z'
+                }.take(20)
+                return if (suffix.isEmpty()) "" else "md:$suffix"
+            }
+            if (lower.startsWith("t9:")) {
+                val suffix = lower.drop(3).filter {
+                    it in 'a'..'z' || it in '2'..'9'
+                }.take(20)
+                return if (suffix.isEmpty()) "" else "t9:$suffix"
+            }
+            return normalizeKey(input).take(16)
+        }
+
+        private fun isCleanBigramContext(text: String, maxLen: Int): Boolean {
+            val body = if (text.startsWith("md:")) text.drop(3) else text
+            return isCleanTokenText(body, maxLen)
+        }
 
         /** LFU-Aging 保留分數：`log2(count + 1) * 1000 - (currentRevision - lastUsed)`。 */
         fun retentionScore(count: Int, lastUsed: Int, currentRevision: Int): Double {
@@ -1367,7 +1471,7 @@ class UserMemoryStore(
         ): MutableMap<String, MutableMap<String, BigramStat>> {
             val out = LinkedHashMap<String, MutableMap<String, BigramStat>>()
             for ((prev, nextMap) in raw) {
-                if (!isCleanTokenText(prev, 8)) continue
+                if (!isCleanBigramContext(prev, 8)) continue
                 val cleanNext = LinkedHashMap<String, BigramStat>()
                 for ((nextWord, stat) in nextMap) {
                     if (isCleanTokenText(nextWord, 6) && stat.count > 0) {
@@ -1386,11 +1490,11 @@ class UserMemoryStore(
         ): MutableMap<String, MutableMap<String, BigramStat>> {
             val out = LinkedHashMap<String, MutableMap<String, BigramStat>>()
             for ((rawKey, targetMap) in raw) {
-                val key = normalizeKey(rawKey)
-                if (key.isEmpty() || key.length > 16) continue
+                val key = normalizeSelectionKey(rawKey)
+                if (key.isEmpty() || key.length > 28) continue
                 val cleanMap = LinkedHashMap<String, BigramStat>()
                 for ((target, stat) in targetMap) {
-                    if (target.isNotEmpty() && target.length <= 24 && stat.count > 0) {
+                    if (target.isNotEmpty() && target.codePointLen() <= 24 && stat.count > 0) {
                         cleanMap[target] = BigramStat(count = min(4, stat.count), lastUsed = stat.lastUsed)
                     }
                 }
@@ -1407,10 +1511,10 @@ class UserMemoryStore(
             }
             val converted = LinkedHashMap<String, Map<String, BigramStat>>()
             for ((prev, nextMap) in archive.bigrams) {
-                if (prev.isEmpty() || prev.codePointLen() > 8) continue
+                if (!isCleanBigramContext(prev, 8)) continue
                 val sub = LinkedHashMap<String, BigramStat>()
                 for ((nextWord, count) in nextMap) {
-                    if (nextWord.isNotEmpty() && nextWord.codePointLen() <= 8 && count > 0) {
+                    if (isCleanTokenText(nextWord, 6) && count > 0) {
                         sub[nextWord] = BigramStat(count = count, lastUsed = archive.revision)
                     }
                 }
@@ -1500,7 +1604,7 @@ class UserMemoryStore(
                 obj.containsKey("bigrams") -> {
                     val migrated = LinkedHashMap<String, MutableMap<String, BigramStat>>()
                     obj["bigrams"]?.jsonObject?.forEach { (prev, subElem) ->
-                        if (isCleanTokenText(prev, 8)) {
+                        if (isCleanBigramContext(prev, 8)) {
                             val cleanNext = LinkedHashMap<String, BigramStat>()
                             subElem.jsonObject.forEach { (nextWord, cntElem) ->
                                 val cnt = cntElem.jsonPrimitive.intOrNull ?: 0

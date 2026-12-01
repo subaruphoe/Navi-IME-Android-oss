@@ -1,5 +1,7 @@
 package org.noadiah.navi.open.ui.keyboard
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -125,8 +128,8 @@ fun KeyButton(
     }
 
     val scope = rememberCoroutineScope()
-    var isPressed by remember(spec.id, model.mode, model.letterLayout, model.englishMode) { mutableStateOf(false) }
-    var activeFlickPreview by remember(spec.id, model.mode, model.letterLayout) { mutableStateOf<String?>(null) }
+    var isPressed by remember(spec.id, model.mode, model.effectiveLetterLayout, model.englishMode) { mutableStateOf(false) }
+    var activeFlickPreview by remember(spec.id, model.mode, model.effectiveLetterLayout) { mutableStateOf<String?>(null) }
     var pressStartMs by remember(spec.id) { mutableStateOf(0L) }
     var releaseJob by remember(spec.id) { mutableStateOf<Job?>(null) }
     var repeatJob by remember(spec.id) { mutableStateOf<Job?>(null) }
@@ -139,7 +142,7 @@ fun KeyButton(
     val currentResolveTouchAt by rememberUpdatedState(resolveTouchAt)
     val currentKeyAtRootOffset by rememberUpdatedState(keyAtRootOffset)
 
-    DisposableEffect(spec.id, model.mode, model.letterLayout, model.englishMode) {
+    DisposableEffect(spec.id, model.mode, model.effectiveLetterLayout, model.englishMode) {
         onDispose {
             releaseJob?.cancel()
             repeatJob?.cancel()
@@ -219,7 +222,7 @@ fun KeyButton(
             "。"
         }
         KeyAction.T9EnglishMode -> "ABC"
-        KeyAction.ExitEnglishMode -> NaviI18n.text("上海閑話", model.uiScript)
+        KeyAction.ExitEnglishMode -> NaviI18n.text(if (model.isMandarinMode) "普通話" else "上海閑話", model.uiScript)
         KeyAction.EmojiKeyboard -> NaviI18n.text("表情", model.uiScript)
         KeyAction.TallReturnBottom -> ""
         KeyAction.Shift -> if (model.isSeparatorKeyActive) NaviI18n.text("分詞", model.uiScript) else "Shift"
@@ -277,7 +280,7 @@ fun KeyButton(
                     true
                 }
             }
-            .pointerInput(spec.id, model.mode, model.letterLayout, isPadFull) {
+            .pointerInput(spec.id, model.mode, model.effectiveLetterLayout, isPadFull) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
@@ -545,7 +548,7 @@ fun KeyButton(
                                         cancelledOutside = false
                                         val heldMs = System.currentTimeMillis() - downTimeMs
                                         if (!model.usesT9Grid &&
-                                            model.letterLayout != LetterLayout.T9 &&
+                                            model.effectiveLetterLayout != LetterLayout.T9 &&
                                             !currentSpec.constantHitArea &&
                                             currentAction is KeyAction.CharacterKey &&
                                             heldMs >= slideThresholdMs
@@ -959,7 +962,13 @@ private fun KeyLabel(
 
         KeyAction.ExitEnglishMode -> {
             Text(
-                text = if (model.script == ScriptOutput.TRADITIONAL) "滬" else "沪",
+                text = if (model.isMandarinMode) {
+                    "普"
+                } else if (model.script == ScriptOutput.TRADITIONAL) {
+                    "滬"
+                } else {
+                    "沪"
+                },
                 fontSize = theme.functionFontSize,
                 fontFamily = theme.fontFamily,
                 fontWeight = FontWeight.Medium,
@@ -1020,41 +1029,35 @@ private fun KeyLabel(
         }
 
         KeyAction.Space -> {
-            if (model.usesT9Grid && model.isComposing) {
-                Text(
-                    text = model.spaceTitle,
-                    fontSize = 16.5.sp,
-                    fontFamily = theme.fontFamily,
-                    fontWeight = t9Weight,
-                    color = foregroundColor
-                )
-            } else {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    if (model.isMandarinReverseLookup && !model.isComposing) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                if (model.usesT9Grid && model.isComposing) {
+                    Text(
+                        text = model.spaceTitle,
+                        fontSize = 16.5.sp,
+                        fontFamily = theme.fontFamily,
+                        fontWeight = t9Weight,
+                        color = foregroundColor
+                    )
+                } else if (!model.isTrackpadMode) {
+                    val hidesBadge = model.usesT9Grid && model.spaceModeFlashText != null
+                    if (!hidesBadge) {
                         Text(
-                            text = model.spaceTitle,
-                            fontSize = 13.5.sp,
-                            fontFamily = theme.fontFamily,
-                            fontWeight = FontWeight.Medium,
-                            color = theme.secondaryTextColor,
-                            modifier = Modifier.align(Alignment.Center)
-                        )
-                    } else {
-                        Text(
-                            text = when {
-                                model.englishMode -> "ABC"
-                                model.script == ScriptOutput.TRADITIONAL -> "滬"
-                                else -> "沪"
-                            },
-                            fontSize = 11.sp,
+                            text = model.spaceModeBadgeText,
+                            fontSize = 12.sp,
                             fontFamily = theme.fontFamily,
                             fontWeight = FontWeight.Normal,
-                            color = theme.secondaryTextColor.copy(alpha = 0.78f),
+                            color = theme.secondaryTextColor.copy(alpha = 0.72f),
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 10.dp, bottom = 5.dp)
                         )
                     }
+                    SpaceModeFlashOverlay(
+                        text = model.spaceModeFlashText,
+                        targetOpacity = model.spaceModeFlashOpacity,
+                        token = model.spaceModeFlashToken,
+                        theme = theme
+                    )
                 }
             }
         }
@@ -1141,6 +1144,37 @@ private fun KeyLabel(
         }
 
         KeyAction.Spacer -> {}
+    }
+}
+
+/**
+ * 空白鍵中央模式切換閃現文字（恆亮停留 0.7s 後以 0.32s 平滑淡出，不攔截空白鍵觸控）。
+ */
+@Composable
+private fun SpaceModeFlashOverlay(
+    text: String?,
+    targetOpacity: Float,
+    token: Int,
+    theme: NaviKeyboardTheme
+) {
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(text, targetOpacity, token) {
+        when {
+            text.isNullOrEmpty() -> alpha.snapTo(0f)
+            targetOpacity > 0f -> alpha.snapTo(targetOpacity)
+            else -> alpha.animateTo(0f, tween(durationMillis = 320))
+        }
+    }
+    if (!text.isNullOrEmpty() && alpha.value > 0.01f) {
+        Text(
+            text = text,
+            fontSize = 15.sp,
+            fontFamily = theme.fontFamily,
+            fontWeight = FontWeight.Normal,
+            color = theme.primaryTextColor.copy(alpha = 0.72f),
+            maxLines = 1,
+            modifier = Modifier.alpha(alpha.value)
+        )
     }
 }
 

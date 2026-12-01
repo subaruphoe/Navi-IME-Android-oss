@@ -209,6 +209,7 @@ class NaviInputMethodService :
             val elapsedSinceImeEditMs = (System.nanoTime() - lastImeTextChangeNano) / 1_000_000L
             val isEchoFromRecentImeEdit = elapsedSinceImeEditMs in 0L..90L && newSelStart == newSelEnd
             if (session.isComposing &&
+                session.overrideOutput == null &&
                 !isEchoFromRecentImeEdit &&
                 newSelStart == 0 &&
                 newSelEnd == 0 &&
@@ -224,15 +225,16 @@ class NaviInputMethodService :
                 }
             }
             if (session.isComposing &&
+                session.overrideOutput == null &&
                 session.usesInlinePreedit &&
                 !isEchoFromRecentImeEdit &&
                 candidatesStart == -1 &&
                 candidatesEnd == -1 &&
                 (oldSelStart != newSelStart || oldSelEnd != newSelEnd)
             ) {
-                session.reset()
+                session.handleExternalHostClear()
             }
-            if (!session.isComposing) {
+            if (!session.isComposing && session.overrideOutput == null) {
                 ClipboardHistoryStore.shared.notifyHostInteraction()
             }
         }
@@ -240,6 +242,7 @@ class NaviInputMethodService :
 
     private fun handleKeyboardHiddenOrFinished() {
         if (!::session.isInitialized || !::keyboardModel.isInitialized) return
+        keyboardModel.handleKeyboardWillDisappear()
         if (session.isComposing) {
             // 先固化輸入框內尚未提交的組字區，避免按返回鍵或意外收起鍵盤時宿主把已打出的字母／片段整段抹除
             isBatchEditingFromIme = true
@@ -250,7 +253,7 @@ class NaviInputMethodService :
             } finally {
                 isBatchEditingFromIme = false
             }
-            session.reset()
+            session.handleExternalHostClear()
         }
         keyboardModel.resetTransientStateOnHide()
         session.flushMemory()
@@ -399,13 +402,31 @@ private class InputConnectionTextOutput(
         get() = true
 
     override fun setMarkedText(text: String) {
+        setMarkedText(text, selectedUTF16Offset = null)
+    }
+
+    override fun setMarkedText(text: String, selectedUTF16Offset: Int?) {
         ClipboardHistoryStore.shared.notifyTypingActivity()
         withBatch { ic ->
             if (text.isEmpty()) {
                 ic.setComposingText("", 1)
                 ic.finishComposingText()
             } else {
-                ic.setComposingText(text, 1)
+                val clampedOffset = selectedUTF16Offset?.coerceIn(0, text.length)
+                if (clampedOffset == 0) {
+                    ic.setComposingText(text, 0)
+                } else {
+                    ic.setComposingText(text, 1)
+                    if (clampedOffset != null && clampedOffset < text.length) {
+                        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+                        if (extracted != null && extracted.selectionEnd >= text.length) {
+                            val composingStart = extracted.selectionEnd - text.length
+                            val maxDocLen = extracted.text?.length ?: extracted.selectionEnd
+                            val target = (composingStart + clampedOffset).coerceIn(0, maxDocLen)
+                            ic.setSelection(target, target)
+                        }
+                    }
+                }
             }
         }
     }

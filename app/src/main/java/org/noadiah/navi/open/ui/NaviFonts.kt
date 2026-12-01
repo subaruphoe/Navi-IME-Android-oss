@@ -11,12 +11,14 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import org.noadiah.navi.open.R
+import java.io.File
 
 /**
- * 吳語罕用擴展漢字（CJK Extension B+，如 `𡍲`、`𠲎`、`𣿂`、`𡋤` 等）子集字型回退中心：
+ * 吳語罕用擴展漢字（CJK Extension B+，如 `𡍲`、`𠲎`、`𣿂`、`𡋤` 等）子集字型回退與拼音排版字型中心：
  * - 內建精簡子集 `res/font/navi_cjk_ext.ttf`（取自 SIL OFL 1.1 開源字型 Plangothic 遍黑體，僅抽取 1,568 個吳語實用擴展漢字）；
- * - 由於子集僅含 U+20000 以上碼位，一般拉丁字母、符號與常用漢字 100% 維持系統原生 Roboto / Noto Sans CJK 字重與渲染，
- *   僅在系統字型缺字時自動無縫落入 `navi_cjk_ext` 顯示，徹底消除 `▯` 豆腐塊。
+ * - 混合漢字家族（`sansSerif` / `serif` / `monospace`）在 API 29+ 優先以系統拉丁字型（Roboto / NotoSerif / DroidSansMono）作為首家族（`mFamilies[0]`），
+ *   再掛載 `navi_cjk_ext` 與 `setSystemFallback`，確保 `Paint.getFontMetricsInt()` 具備完整拉丁下伸部（`g`、`p`、`q`、`y`、`j`）高度，杜絕拼音底部像素被裁切；
+ * - 純拉丁拼音與讀音標籤提供 `latinSans` 與 `latinCondensed`，直接使用系統原生拉丁字型度量。
  */
 object NaviFonts {
     @Volatile
@@ -32,7 +34,23 @@ object NaviFonts {
     private var cachedMono: FontFamily? = null
 
     @Volatile
+    private var cachedLatinCondensed: FontFamily? = null
+
+    @Volatile
     private var cachedTypography: Typography? = null
+
+    /** 純拉丁拼音／音節標籤專用無襯線字型（完整保留 Roboto 下伸部度量，不混入 CJK 淺 descent）。 */
+    val latinSans: FontFamily = FontFamily.SansSerif
+
+    /** 純拉丁緊縮讀音標註專用字型（供候選詞滬語讀音、推薦欄讀音與詞典注音膠囊使用）。 */
+    fun latinCondensed(): FontFamily {
+        cachedLatinCondensed?.let { return it }
+        synchronized(this) {
+            cachedLatinCondensed?.let { return it }
+            val tf = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+            return FontFamily(tf).also { cachedLatinCondensed = it }
+        }
+    }
 
     fun sansSerif(context: Context): FontFamily {
         cachedSans?.let { return it }
@@ -92,6 +110,53 @@ object NaviFonts {
         }
     }
 
+    private fun resolveSystemPrimaryFontFamily(systemFamilyName: String): PlatformFontFamily? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val candidates: List<Pair<String, List<String>>> = when (systemFamilyName) {
+            "serif" -> listOf(
+                "/system/fonts/NotoSerif-Regular.ttf" to listOf("/system/fonts/NotoSerif-Bold.ttf")
+            )
+            "monospace" -> listOf(
+                "/system/fonts/DroidSansMono.ttf" to emptyList(),
+                "/system/fonts/CutiveMono.ttf" to emptyList()
+            )
+            "sans-serif-condensed" -> listOf(
+                "/system/fonts/RobotoCondensed-Regular.ttf" to listOf(
+                    "/system/fonts/RobotoCondensed-Medium.ttf",
+                    "/system/fonts/RobotoCondensed-Bold.ttf"
+                ),
+                "/system/fonts/Roboto-Regular.ttf" to listOf(
+                    "/system/fonts/Roboto-Medium.ttf",
+                    "/system/fonts/Roboto-Bold.ttf"
+                ),
+                "/system/fonts/RobotoStatic-Regular.ttf" to emptyList()
+            )
+            else -> listOf(
+                "/system/fonts/Roboto-Regular.ttf" to listOf(
+                    "/system/fonts/Roboto-Medium.ttf",
+                    "/system/fonts/Roboto-Bold.ttf"
+                ),
+                "/system/fonts/RobotoStatic-Regular.ttf" to emptyList()
+            )
+        }
+        for ((regularPath, extraPaths) in candidates) {
+            val regularFile = File(regularPath)
+            if (!regularFile.isFile) continue
+            val built = runCatching {
+                val b = PlatformFontFamily.Builder(PlatformFont.Builder(regularFile).build())
+                for (extra in extraPaths) {
+                    val f = File(extra)
+                    if (f.isFile) {
+                        runCatching { b.addFont(PlatformFont.Builder(f).build()) }
+                    }
+                }
+                b.build()
+            }.getOrNull()
+            if (built != null) return built
+        }
+        return null
+    }
+
     private fun buildFallbackFamily(context: Context, systemFamilyName: String): FontFamily {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
@@ -111,9 +176,17 @@ object NaviFonts {
                     )
                 }
                 val extFamily = builder.build()
-                val typeface = Typeface.CustomFallbackBuilder(extFamily)
-                    .setSystemFallback(systemFamilyName)
-                    .build()
+                val primaryLatin = resolveSystemPrimaryFontFamily(systemFamilyName)
+                val typeface = if (primaryLatin != null) {
+                    Typeface.CustomFallbackBuilder(primaryLatin)
+                        .addCustomFallback(extFamily)
+                        .setSystemFallback(systemFamilyName)
+                        .build()
+                } else {
+                    Typeface.CustomFallbackBuilder(extFamily)
+                        .setSystemFallback(systemFamilyName)
+                        .build()
+                }
                 return FontFamily(typeface)
             }
         }

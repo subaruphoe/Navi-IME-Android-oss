@@ -48,6 +48,7 @@ import org.noadiah.navi.open.core.PhoneticReferenceEntry
 import org.noadiah.navi.open.core.PhoneticReferenceRows
 import org.noadiah.navi.open.core.RomanizationScheme
 import org.noadiah.navi.open.core.ScriptOutput
+import org.noadiah.navi.open.ui.NaviFonts
 
 /**
  * 拼音參考表主體：供引導頁與設定頁「看拼音」共用。
@@ -211,7 +212,7 @@ private fun PhoneticReferenceCard(
     modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = modifier.height(52.dp),
+        modifier = modifier.height(56.dp),
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp
@@ -226,6 +227,7 @@ private fun PhoneticReferenceCard(
             Text(
                 text = entry.spelling(scheme),
                 fontSize = 15.sp,
+                fontFamily = NaviFonts.latinSans,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,

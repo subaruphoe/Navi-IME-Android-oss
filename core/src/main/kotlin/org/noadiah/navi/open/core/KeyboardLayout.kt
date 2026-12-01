@@ -6,6 +6,12 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** 字母鍵位排列。 */
 enum class LetterLayout(val rawValue: String) {
@@ -237,7 +243,7 @@ data class KeyboardLayout(val rows: List<List<KeySpec>>) {
                 )
             }
 
-            if (mode == KeyboardMode.LETTERS && letters == LetterLayout.T9 && !isEnglish && !isInlineDictionarySearch) {
+            if (mode == KeyboardMode.LETTERS && letters == LetterLayout.T9 && !isEnglish) {
                 return makeCompactT9Layout(
                     showsNextKeyboardKey = showsNextKeyboardKey,
                     showsToneKey = showsToneKey
@@ -1162,7 +1168,7 @@ class KeyGridGeometry(
                 r.toDouble() * (dimensions.keyHeight + dimensions.rowSpacing) + dimensions.keyHeight + dimensions.rowSpacing * 0.5
             }
         }
-        resolver = if (controller.mode == KeyboardMode.LETTERS && !controller.usesT9Grid && controller.letterLayout != LetterLayout.T9) {
+        resolver = if (controller.mode == KeyboardMode.LETTERS && !controller.usesT9Grid && controller.effectiveLetterLayout != LetterLayout.T9) {
             KeyAmbiguityResolver.create(
                 rows = rows,
                 columns = columns,
@@ -1401,6 +1407,82 @@ data class T9FlickPopupState(
     }
 }
 
+/** 長按候選詞彈出「刪脫」氣泡的錨點狀態（像素座標）。 */
+data class CandidateDeleteMenuState(
+    val candidate: Candidate,
+    val leftPx: Float,
+    val topPx: Float,
+    val widthPx: Float,
+    val heightPx: Float
+)
+
+/** 詞典搜尋欄專用的記憶體 `TextOutput` 轉接器：讓吳語詞典搜尋走完整 `InputSession` 組字／選詞／T9／退格流程，同時徹底隔離宿主輸入框與個人記憶。 */
+private class DictionarySearchTextOutput : TextOutput {
+    var text: String = ""
+        set(value) {
+            if (field != value) {
+                field = value
+                onTextChange?.invoke(value)
+            }
+        }
+
+    var markedText: String = ""
+        @JvmName("assignMarkedText")
+        set(value) {
+            if (field != value) {
+                field = value
+                onMarkedTextChange?.invoke(value)
+            }
+        }
+
+    var markedCursorOffset: Int? = null
+    var onTextChange: ((String) -> Unit)? = null
+    var onMarkedTextChange: ((String) -> Unit)? = null
+
+    override val supportsMarkedText: Boolean get() = true
+
+    override fun insert(text: String) {
+        markedText = ""
+        markedCursorOffset = null
+        this.text += text
+    }
+
+    override fun deleteBackward() {
+        if (markedText.isNotEmpty()) {
+            markedText = ""
+            markedCursorOffset = null
+            return
+        }
+        if (text.isNotEmpty()) {
+            val lastCp = text.codePointBefore(text.length)
+            text = text.substring(0, text.length - Character.charCount(lastCp))
+        }
+    }
+
+    override fun setMarkedText(text: String) {
+        markedText = text
+        markedCursorOffset = text.length
+    }
+
+    override fun setMarkedText(text: String, selectedUTF16Offset: Int?) {
+        markedText = text
+        val maxLen = text.length
+        markedCursorOffset = min(max(selectedUTF16Offset ?: maxLen, 0), maxLen)
+    }
+
+    override fun unmarkText() {
+        text += markedText
+        markedText = ""
+        markedCursorOffset = null
+    }
+
+    override val hasTextBeforeCursor: Boolean
+        get() = markedText.isNotEmpty() || text.isNotEmpty()
+
+    override fun canMoveCursor(offset: Int): Boolean =
+        offset != 0 && (markedText.isNotEmpty() || text.isNotEmpty())
+}
+
 /** 詞典「普通話反查」模式下，依用戶實際選字粒度生成的單個注音積木塊（上標上海話讀音、下排漢字）。 */
 data class ReverseLookupBlock(
     val id: String = UUID.randomUUID().toString(),
@@ -1522,9 +1604,9 @@ class KeyboardController(
                 field = value
                 if (wasDictionary) {
                     session.cancelDictionarySearch()
-                    if (isMandarinReverseLookup) {
-                        deactivateMandarinReverseLookup()
-                    }
+                    teardownDictionaryOverrideOutput()
+                    committedReverseLookupBlocks = emptyList()
+                    previewReverseLookupBlockIDs.clear()
                     dictionaryQuery = ""
                     dictionaryResults = emptyList()
                 }
@@ -1540,6 +1622,14 @@ class KeyboardController(
             }
         }
 
+    var dictionaryMarkedText: String = ""
+        set(value) {
+            if (field != value) {
+                field = value
+                notifyStateChanged()
+            }
+        }
+
     var dictionaryResults: List<LexiconEntry> = emptyList()
         set(value) {
             if (field != value) {
@@ -1548,20 +1638,125 @@ class KeyboardController(
             }
         }
 
-    /** 詞典面板內是否已進入「漢語拼音反查」輸入模式。 */
-    var isMandarinReverseLookup: Boolean = false
+    /** 是否處於「普通話（海派雙軌）」輸入模式（由工具列獨立切換，與詞典面板解耦）。 */
+    var isMandarinMode: Boolean = false
         private set
+
+    /** 向後相容別名。 */
+    val isMandarinReverseLookup: Boolean
+        get() = isMandarinMode
 
     var committedReverseLookupBlocks: List<ReverseLookupBlock> = emptyList()
         private set
     private val previewReverseLookupBlockIDs = mutableListOf<String>()
+    private var dictionaryOutputAdapter: DictionarySearchTextOutput? = null
 
     val isInlineDictionarySearchActive: Boolean
-        get() = activePanel == ToolbarPanel.DICTIONARY && !isMandarinReverseLookup
+        get() = activePanel == ToolbarPanel.DICTIONARY && !isMandarinMode
+
+    /** 空白鍵右下角模式標示（英文 `"ABC"`、普通話 `"普"`、上海話 `"滬"`／`"沪"`）。 */
+    val spaceModeBadgeText: String
+        get() = when {
+            englishMode -> "ABC"
+            isMandarinMode -> "普"
+            script == ScriptOutput.TRADITIONAL -> "滬"
+            else -> "沪"
+        }
+
+    var spaceModeFlashText: String? = null
+        private set
+    var spaceModeFlashOpacity: Float = 0f
+        private set
+    var spaceModeFlashToken: Int = 0
+        private set
+    private var spaceModeFlashJob: Job? = null
+    private val flashScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private fun dispatchToControllerUI(block: () -> Unit) {
+        val exec = session.uiExecutor
+        if (exec != null) {
+            exec(block)
+        } else {
+            block()
+        }
+    }
+
+    fun triggerSpaceModeFlash(text: String) {
+        spaceModeFlashJob?.cancel()
+        spaceModeFlashText = text
+        spaceModeFlashOpacity = 1f
+        spaceModeFlashToken += 1
+        val token = spaceModeFlashToken
+        notifyStateChanged()
+        spaceModeFlashJob = flashScope.launch {
+            delay(700L)
+            dispatchToControllerUI {
+                if (spaceModeFlashToken == token) {
+                    spaceModeFlashOpacity = 0f
+                    notifyStateChanged()
+                }
+            }
+            delay(350L)
+            dispatchToControllerUI {
+                if (spaceModeFlashToken == token) {
+                    spaceModeFlashText = null
+                    notifyStateChanged()
+                }
+            }
+        }
+    }
+
+    fun cancelSpaceModeFlash() {
+        spaceModeFlashJob?.cancel()
+        spaceModeFlashJob = null
+        if (spaceModeFlashOpacity != 0f || spaceModeFlashText != null) {
+            spaceModeFlashOpacity = 0f
+            spaceModeFlashText = null
+            spaceModeFlashToken += 1
+            notifyStateChanged()
+        }
+    }
+
+    var candidateDeleteMenu: CandidateDeleteMenuState? = null
+        private set
+
+    fun presentCandidateDeleteMenu(
+        candidate: Candidate,
+        leftPx: Float,
+        topPx: Float,
+        widthPx: Float,
+        heightPx: Float
+    ) {
+        if (!candidate.isUserMemory) return
+        feedback.secondaryMenuOpened()
+        candidateDeleteMenu = CandidateDeleteMenuState(
+            candidate = candidate,
+            leftPx = leftPx,
+            topPx = topPx,
+            widthPx = widthPx,
+            heightPx = heightPx
+        )
+        notifyStateChanged()
+    }
+
+    fun dismissCandidateDeleteMenu() {
+        if (candidateDeleteMenu != null) {
+            candidateDeleteMenu = null
+            notifyStateChanged()
+        }
+    }
+
+    fun confirmDeleteUserMemoryCandidate() {
+        val menu = candidateDeleteMenu ?: return
+        candidateDeleteMenu = null
+        feedback.uiTap()
+        session.deleteUserMemoryCandidate(menu.candidate)
+        notifyStateChanged()
+    }
 
     val displayedReverseLookupBlocks: List<ReverseLookupBlock>
         get() {
-            if (!isMandarinReverseLookup) return emptyList()
+            if (!isMandarinMode) return emptyList()
             val composingSegs = session.selectedSegments
             if (composingSegs.isEmpty()) {
                 previewReverseLookupBlockIDs.clear()
@@ -1662,8 +1857,13 @@ class KeyboardController(
     var layoutClass: KeyboardLayoutClass = KeyboardLayoutClass.COMPACT
         set(value) {
             if (field != value) {
+                val oldPadFull = field.isPadFull
                 field = value
                 showsSecondaryMenu = false
+                candidateDeleteMenu = null
+                if (value.isPadFull != oldPadFull) {
+                    syncEngineTypoPreferences()
+                }
                 notifyStateChanged()
             }
         }
@@ -1679,22 +1879,32 @@ class KeyboardController(
             }
         }
 
-    /** 當前是否渲染緊湊九鍵（九宮格）鍵位網格（普通話反查下同樣保持九鍵；平板全寬、英文模式與常規詞典搜尋欄啟用時自動使用 26 鍵）。 */
+    /** 當前實際渲染與送往引擎的字母佈局：平板全寬佈局下若用戶偏好為九鍵，自動切回 26 鍵 QWERTY，同時保留存儲偏好供小窗／手機恢復。 */
+    val effectiveLetterLayout: LetterLayout
+        get() = if (layoutClass.isPadFull && letterLayout == LetterLayout.T9) LetterLayout.QWERTY else letterLayout
+
+    /** 當前是否渲染緊湊九鍵（九宮格）鍵位網格（上海話／普通話與詞典速查下皆保持九鍵；僅平板全寬、英文與非字母面板切換）。 */
     val usesT9Grid: Boolean
         get() = mode == KeyboardMode.LETTERS &&
-            letterLayout == LetterLayout.T9 &&
-            !layoutClass.isPadFull &&
+            effectiveLetterLayout == LetterLayout.T9 &&
             !englishMode &&
-            !isInlineDictionarySearchActive &&
             activePanel != ToolbarPanel.CLIPBOARD &&
             activePanel != ToolbarPanel.EMOJI
 
-    /** 九鍵組字時是否於候選列正上方顯示橫向「選讀音列」（含普通話九鍵反查）。 */
+    /** 九鍵組字時是否於候選列正上方顯示橫向「選讀音列」（含普通話模式與詞典速查）。 */
     val showsT9SyllableBar: Boolean
         get() = usesT9Grid &&
             session.isComposing &&
-            !showsKaomoji &&
-            (activePanel == null || isMandarinReverseLookup)
+            !showsKaomoji
+
+    var showWuReadingInMandarin: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                syncEngineTypoPreferences()
+                notifyStateChanged()
+            }
+        }
 
     var enhancedTypoCorrection: Boolean = true
         set(value) {
@@ -1705,9 +1915,9 @@ class KeyboardController(
             }
         }
 
-    /** 當前佈局下實際生效的增強糾錯狀態（九鍵模式下固定為 `false`，保留用戶為 26 鍵存儲的設定值）。 */
+    /** 當前佈局下實際生效的增強糾錯狀態（實際呈現九鍵模式下固定為 `false`，保留用戶為 26 鍵存儲的設定值）。 */
     val effectiveEnhancedTypoCorrection: Boolean
-        get() = enhancedTypoCorrection && letterLayout != LetterLayout.T9
+        get() = enhancedTypoCorrection && effectiveLetterLayout != LetterLayout.T9
 
     var toneKeyEnabled: Boolean = false
         set(value) {
@@ -1728,7 +1938,7 @@ class KeyboardController(
         }
 
     val showsToneKey: Boolean
-        get() = toneKeyEnabled && mode == KeyboardMode.LETTERS && !englishMode && !isMandarinReverseLookup
+        get() = toneKeyEnabled && mode == KeyboardMode.LETTERS && !englishMode && !isMandarinMode
 
     var returnKeyKind: ReturnKeyKind = ReturnKeyKind.DEFAULT
         set(value) {
@@ -1756,7 +1966,7 @@ class KeyboardController(
         val activeDims = if (usesT9Grid) baseDimensions.applyingT9CompactMetrics() else baseDimensions
         return activeDims.height(
             showingDictionaryPopup = activePanel == ToolbarPanel.DICTIONARY,
-            isReverseLookup = isMandarinReverseLookup,
+            isReverseLookup = isMandarinMode,
             showingT9Syllables = showsT9SyllableBar
         )
     }
@@ -1822,6 +2032,7 @@ class KeyboardController(
         }
         toneKeyEnabled = store.getBoolean(NaviSettingsKey.toneKeyEnabled, false)
         strictToneInput = store.getBoolean(NaviSettingsKey.strictToneInput, false)
+        showWuReadingInMandarin = store.getBoolean(NaviSettingsKey.mandarinShowWuReading, false)
         store.getString(NaviSettingsKey.letterLayout)?.let { letterLayout = LetterLayout.fromRawValue(it) }
         uiScript = NaviI18n.loadAppScript(store)
         script = store.getString(NaviSettingsKey.script)?.let { ScriptOutput.fromRawValue(it) }
@@ -1832,22 +2043,24 @@ class KeyboardController(
     }
 
     private fun syncEngineTypoPreferences() {
-        val layout = letterLayout
+        val layout = effectiveLetterLayout
         val enhanced = effectiveEnhancedTypoCorrection
         val toneKey = toneKeyEnabled
         val strictTone = strictToneInput
-        val reverseLookup = isMandarinReverseLookup
+        val mandarinMode = isMandarinMode
+        val showWu = showWuReadingInMandarin
         session.updateEngineOptions { opts ->
             opts.letterLayout = layout
             opts.enhancedTypoCorrection = enhanced
             opts.toneKeyEnabled = toneKey
             opts.strictToneInput = strictTone
-            opts.isMandarinReverseLookup = reverseLookup
+            opts.isMandarinMode = mandarinMode
+            opts.showWuReadingInMandarin = showWu
         }
     }
 
     private fun appendReverseLookupSegments(segments: List<Candidate>) {
-        if (activePanel != ToolbarPanel.DICTIONARY || !isMandarinReverseLookup) {
+        if (activePanel != ToolbarPanel.DICTIONARY || !isMandarinMode) {
             previewReverseLookupBlockIDs.clear()
             return
         }
@@ -1875,7 +2088,7 @@ class KeyboardController(
     }
 
     private fun appendReverseLookupLiteral(literal: String) {
-        if (activePanel != ToolbarPanel.DICTIONARY || !isMandarinReverseLookup || literal.isEmpty()) return
+        if (activePanel != ToolbarPanel.DICTIONARY || !isMandarinMode || literal.isEmpty()) return
         val reading = session.engine.wuReadingAnnotation(literal)
         committedReverseLookupBlocks = committedReverseLookupBlocks + ReverseLookupBlock(
             text = literal,
@@ -1886,7 +2099,7 @@ class KeyboardController(
     }
 
     private fun deleteLastReverseLookupCharacter() {
-        if (activePanel != ToolbarPanel.DICTIONARY || !isMandarinReverseLookup) return
+        if (activePanel != ToolbarPanel.DICTIONARY || !isMandarinMode) return
         val last = committedReverseLookupBlocks.lastOrNull() ?: return
         val updated = committedReverseLookupBlocks.toMutableList()
         val textCps = last.text.toCodePointStrings()
@@ -1909,39 +2122,123 @@ class KeyboardController(
         notifyStateChanged()
     }
 
-    /** 於詞典框內按下「反查普通話」按鈕：進入漢語拼音反查模式。 */
-    fun activateMandarinReverseLookup() {
-        if (activePanel != ToolbarPanel.DICTIONARY || isMandarinReverseLookup) return
+    /** 切換「上海閑話 ↔ 普通話（海派雙軌）」輸入模式。 */
+    fun toggleMandarinMode() {
         feedback.uiTap()
-        showsKaomoji = false
+        setMandarinMode(!isMandarinMode)
+    }
+
+    /** 顯式設定普通話／上海話模式：安全清空組字與內嵌暫定文字、同步詞典覆寫輸出、並在空白鍵中央閃現語言提示。 */
+    fun setMandarinMode(enabled: Boolean) {
+        if (enabled == isMandarinMode && !englishMode) return
+        candidateDeleteMenu = null
         showsSecondaryMenu = false
+        showsKaomoji = false
         isCandidatePanelExpanded = false
-        if (englishMode) englishMode = false
+        isTrackpadMode = false
+        if (activePanel == ToolbarPanel.CLIPBOARD || activePanel == ToolbarPanel.EMOJI) {
+            activePanel = null
+        }
+        pendingPresses.clear()
+        pendingSpaceTapTimeMs = null
+        pendingReturnTapTimeMs = null
+        pendingVariantTap = null
+        pendingFlickCrossTap = null
+        t9FlickPopup = null
+        deferredReturnToken = null
+
+        session.clearComposing()
+        dictionaryMarkedText = ""
+        if (englishMode) {
+            englishMode = false
+        }
+        isMandarinMode = enabled
         mode = KeyboardMode.LETTERS
         shift = ShiftState.OFF
-        dictionaryQuery = ""
-        dictionaryResults = emptyList()
-        committedReverseLookupBlocks = emptyList()
-        previewReverseLookupBlockIDs.clear()
-        session.reset()
-        isMandarinReverseLookup = true
+
+        if (activePanel == ToolbarPanel.DICTIONARY) {
+            committedReverseLookupBlocks = emptyList()
+            previewReverseLookupBlockIDs.clear()
+            if (enabled) {
+                session.overrideOutput = null
+                dictionaryOutputAdapter?.markedText = ""
+                dictionaryOutputAdapter?.markedCursorOffset = null
+            } else {
+                wireDictionaryOverrideOutput()
+                refreshDictionaryResults()
+            }
+        } else {
+            session.overrideOutput = null
+        }
+
         syncEngineTypoPreferences()
+        triggerSpaceModeFlash(NaviI18n.text(if (enabled) "普通話" else "上海閑話", uiScript))
         notifyStateChanged()
+    }
+
+    fun activateMandarinReverseLookup() {
+        setMandarinMode(true)
     }
 
     fun deactivateMandarinReverseLookup() {
-        if (!isMandarinReverseLookup) return
-        session.reset()
-        isCandidatePanelExpanded = false
-        isMandarinReverseLookup = false
-        committedReverseLookupBlocks = emptyList()
-        previewReverseLookupBlockIDs.clear()
-        syncEngineTypoPreferences()
-        notifyStateChanged()
+        setMandarinMode(false)
     }
 
-    /** 鍵盤視窗收起或按系統返回鍵關閉時，統一清理所有臨時面板、漢語拼音反查與待命觸控狀態。 */
+    private fun wireDictionaryOverrideOutput() {
+        val adapter = dictionaryOutputAdapter ?: DictionarySearchTextOutput().also { dictionaryOutputAdapter = it }
+        adapter.onTextChange = null
+        adapter.onMarkedTextChange = null
+        adapter.text = dictionaryQuery
+        adapter.markedText = ""
+        adapter.markedCursorOffset = null
+        dictionaryMarkedText = ""
+        adapter.onTextChange = { newText ->
+            if (dictionaryQuery != newText) {
+                dictionaryQuery = newText
+            }
+            refreshDictionaryResults()
+        }
+        adapter.onMarkedTextChange = { newMarked ->
+            if (dictionaryMarkedText != newMarked) {
+                dictionaryMarkedText = newMarked
+            }
+            if (dictionaryQuery.isEmpty()) {
+                refreshDictionaryResults()
+            }
+        }
+        session.overrideOutput = adapter
+    }
+
+    private fun teardownDictionaryOverrideOutput() {
+        session.clearComposing()
+        session.overrideOutput = null
+        dictionaryMarkedText = ""
+        dictionaryOutputAdapter?.markedText = ""
+        dictionaryOutputAdapter?.markedCursorOffset = null
+    }
+
+    private fun closeDictionaryPanel() {
+        teardownDictionaryOverrideOutput()
+        isCandidatePanelExpanded = false
+        committedReverseLookupBlocks = emptyList()
+        previewReverseLookupBlockIDs.clear()
+        dictionaryQuery = ""
+        dictionaryResults = emptyList()
+        activePanel = null
+    }
+
+    fun handleKeyboardWillDisappear() {
+        cancelSpaceModeFlash()
+        candidateDeleteMenu = null
+        if (activePanel == ToolbarPanel.DICTIONARY || session.overrideOutput != null) {
+            closeDictionaryPanel()
+        }
+    }
+
+    /** 鍵盤視窗收起或按系統返回鍵關閉時，統一清理所有臨時面板、覆寫輸出與待命觸控狀態。 */
     fun resetTransientStateOnHide() {
+        cancelSpaceModeFlash()
+        candidateDeleteMenu = null
         pendingPresses.clear()
         pendingSpaceTapTimeMs = null
         pendingReturnTapTimeMs = null
@@ -1954,10 +2251,9 @@ class KeyboardController(
         showsSecondaryMenu = false
         showsKaomoji = false
         isCandidatePanelExpanded = false
-        if (isMandarinReverseLookup) {
-            deactivateMandarinReverseLookup()
-        }
-        if (activePanel != null) {
+        if (activePanel == ToolbarPanel.DICTIONARY || session.overrideOutput != null) {
+            closeDictionaryPanel()
+        } else if (activePanel != null) {
             activePanel = null
         }
         if (dictionaryQuery.isNotEmpty() || dictionaryResults.isNotEmpty()) {
@@ -1971,10 +2267,10 @@ class KeyboardController(
         get() = KeyboardLayout.make(
             mode = mode,
             showsNextKeyboardKey = showsNextKeyboardKey,
-            letters = letterLayout,
+            letters = effectiveLetterLayout,
             isEnglish = englishMode,
             showsToneKey = showsToneKey,
-            isMandarinReverseLookup = isMandarinReverseLookup,
+            isMandarinReverseLookup = isMandarinMode,
             isInlineDictionarySearch = isInlineDictionarySearchActive,
             currencySymbol = currencySymbol,
             layoutClass = layoutClass
@@ -1988,11 +2284,14 @@ class KeyboardController(
         }
 
     val isSeparatorKeyActive: Boolean
-        get() = mode == KeyboardMode.LETTERS && !englishMode &&
-            (session.isComposing || (isInlineDictionarySearchActive && dictionaryQuery.isNotEmpty()))
+        get() = mode == KeyboardMode.LETTERS && !englishMode && session.isComposing
 
     val returnSymbolName: String
-        get() = if (isForcingNewlineReturn || isInlineDictionarySearchActive) "return.left" else returnKeyKind.symbolName
+        get() = if (isForcingNewlineReturn || (isInlineDictionarySearchActive && !session.isComposing)) {
+            "return.left"
+        } else {
+            returnKeyKind.symbolName
+        }
 
     val usesLongPressReturnForNewline: Boolean
         get() = longPressReturnForcesNewline &&
@@ -2000,21 +2299,21 @@ class KeyboardController(
 
     val isReturnKeyProminent: Boolean
         get() = when {
-            isInlineDictionarySearchActive -> false
+            isInlineDictionarySearchActive && !session.isComposing -> false
             usesT9Grid -> returnKeyKind.isProminent
             else -> returnKeyKind.isProminent || session.isComposing
         }
 
     val spaceTitle: String
-        get() = when {
-            isInlineDictionarySearchActive -> NaviI18n.text(if (dictionaryResults.isEmpty()) "上海閑話" else "選定", uiScript)
-            isMandarinReverseLookup -> NaviI18n.text(if (session.isComposing) "選定" else "漢語拼音", uiScript)
-            else -> NaviI18n.text(if (session.isComposing) "選定" else "上海閑話", uiScript)
+        get() = if (session.isComposing) {
+            NaviI18n.text("選定", uiScript)
+        } else {
+            NaviI18n.text(if (isMandarinMode) "漢語拼音" else "上海閑話", uiScript)
         }
 
     val returnTitle: String
         get() = when {
-            isInlineDictionarySearchActive -> NaviI18n.text("關閉", uiScript)
+            isInlineDictionarySearchActive && !session.isComposing -> NaviI18n.text("關閉", uiScript)
             session.isComposing -> NaviI18n.text("確認", uiScript)
             else -> NaviI18n.text(returnKeyKind.titleKey, uiScript)
         }
@@ -2268,11 +2567,7 @@ class KeyboardController(
                 feedback.keyDown(action)
                 commitPendingPresses()
                 handle(action, touchSample)
-                if (isInlineDictionarySearchActive || session.isComposing) {
-                    handle(KeyAction.Space)
-                } else {
-                    pendingSpaceTapTimeMs = spaceTime
-                }
+                pendingSpaceTapTimeMs = spaceTime
                 return pressCounter
             }
             flushPendingSpaceIfNeeded()
@@ -2355,7 +2650,7 @@ class KeyboardController(
         if (mode == KeyboardMode.LETTERS &&
             !englishMode &&
             shift == ShiftState.OFF &&
-            (activePanel == null || isMandarinReverseLookup) &&
+            (activePanel == null || activePanel == ToolbarPanel.DICTIONARY) &&
             c.length == 1 &&
             c[0] in 'a'..'z'
         ) {
@@ -2371,8 +2666,8 @@ class KeyboardController(
 
     private fun commitCharacterPresses(due: List<PendingPress>) {
         if (due.isEmpty()) return
+        cancelSpaceModeFlash()
         if (due.size > 1 &&
-            !isInlineDictionarySearchActive &&
             activePanel != ToolbarPanel.CLIPBOARD &&
             activePanel != ToolbarPanel.EMOJI &&
             !showsKaomoji &&
@@ -2485,11 +2780,7 @@ class KeyboardController(
 
     private fun handleFlickLiteral(flick: String) {
         showsSecondaryMenu = false
-        if (isInlineDictionarySearchActive) {
-            dictionaryQuery += flick
-            refreshDictionaryResults()
-            return
-        }
+        cancelSpaceModeFlash()
         if (activePanel == ToolbarPanel.CLIPBOARD || activePanel == ToolbarPanel.EMOJI) activePanel = null
         if (showsKaomoji) showsKaomoji = false
         session.insertLiteral(flick)
@@ -2523,9 +2814,9 @@ class KeyboardController(
         isForcingNewlineReturn = true
         feedback.keyRepeat(KeyAction.ReturnKey)
         if (isInlineDictionarySearchActive) {
-            activePanel = null
-            dictionaryQuery = ""
-            dictionaryResults = emptyList()
+            closeDictionaryPanel()
+            notifyStateChanged()
+            return true
         }
         session.forceNewline()
         if (!session.isComposing) isCandidatePanelExpanded = false
@@ -2561,28 +2852,27 @@ class KeyboardController(
     }
 
     fun beginSpacePress(timeMs: Long = System.currentTimeMillis()): Boolean {
+        isTrackpadMode = false
         flushPendingReturnIfNeeded()
         flushPendingVariantIfNeeded()
         flushPendingFlickCrossIfNeeded()
         commitPendingPresses()
         feedback.keyDown(KeyAction.Space)
-        return if (isInlineDictionarySearchActive || session.isComposing) {
-            pendingSpaceTapTimeMs = null
-            handle(KeyAction.Space)
-            true
-        } else {
-            pendingSpaceTapTimeMs = timeMs
-            false
-        }
+        pendingSpaceTapTimeMs = timeMs
+        return false
     }
 
     fun activateTrackpadMode() {
         pendingSpaceTapTimeMs = null
+        cancelSpaceModeFlash()
         if (!isTrackpadMode) {
             isTrackpadMode = true
-            val hasControllableText = session.isComposing ||
-                (session.output?.canMoveCursor(-1) == true) ||
-                (session.output?.canMoveCursor(1) == true)
+            val targetOut = session.overrideOutput ?: session.output
+            val hasControllableText = if (session.isComposing) {
+                session.canMoveComposingCursor(-1) || session.canMoveComposingCursor(1)
+            } else {
+                (targetOut?.canMoveCursor(-1) == true) || (targetOut?.canMoveCursor(1) == true)
+            }
             if (hasControllableText) {
                 feedback.cursorMoved()
             }
@@ -2596,7 +2886,13 @@ class KeyboardController(
         val step = if (bySteps > 0) 1 else -1
         var movedAny = false
         repeat(abs(bySteps)) {
-            if (session.moveCursor(step)) {
+            val targetOut = session.overrideOutput ?: session.output
+            val canMove = if (session.isComposing) {
+                session.canMoveComposingCursor(step)
+            } else {
+                targetOut?.canMoveCursor(step) == true
+            }
+            if (canMove && session.moveCursor(step)) {
                 movedAny = true
             }
         }
@@ -2631,12 +2927,13 @@ class KeyboardController(
 
     fun performRepeatDelete(): Boolean {
         if (isInlineDictionarySearchActive) {
-            if (dictionaryQuery.isEmpty()) return false
+            if (!session.isComposing && dictionaryQuery.isEmpty()) return false
             feedback.keyRepeat(KeyAction.Delete)
-            handle(KeyAction.Delete)
+            session.deleteBackward()
             return true
         }
-        val canDelete = session.isComposing || (session.output?.hasTextBeforeCursor ?: true)
+        val targetOut = session.overrideOutput ?: session.output
+        val canDelete = session.isComposing || (targetOut?.hasTextBeforeCursor ?: true)
         if (canDelete) {
             feedback.keyRepeat(KeyAction.Delete)
         }
@@ -2659,10 +2956,7 @@ class KeyboardController(
 
     fun handle(action: KeyAction, touchSample: KeyTouchSample?) {
         showsSecondaryMenu = false
-        if (isInlineDictionarySearchActive) {
-            handleDictionaryAction(action)
-            return
-        }
+        if (candidateDeleteMenu != null) candidateDeleteMenu = null
         if (activePanel == ToolbarPanel.CLIPBOARD ||
             (activePanel == ToolbarPanel.EMOJI && action != KeyAction.Delete && action != KeyAction.EmojiKeyboard)
         ) {
@@ -2671,15 +2965,18 @@ class KeyboardController(
         if (showsKaomoji) showsKaomoji = false
         when (action) {
             KeyAction.Kaomoji -> {
+                cancelSpaceModeFlash()
                 if (session.isComposing) session.space()
                 session.clearPredictions()
                 showsKaomoji = true
             }
             KeyAction.EmojiKeyboard -> {
+                cancelSpaceModeFlash()
                 togglePanel(ToolbarPanel.EMOJI)
                 return
             }
             is KeyAction.CharacterKey -> {
+                cancelSpaceModeFlash()
                 val c = action.char
                 if (englishMode) {
                     val out = if (mode == KeyboardMode.LETTERS && shift != ShiftState.OFF) c.uppercase() else c
@@ -2693,6 +2990,7 @@ class KeyboardController(
                 }
             }
             is KeyAction.T9Key -> {
+                cancelSpaceModeFlash()
                 session.typeT9Digit(action.digit)
             }
             KeyAction.T9Separator -> {
@@ -2722,6 +3020,7 @@ class KeyboardController(
                 pendingFlickCrossTap = null
                 shift = ShiftState.OFF
                 englishMode = true
+                triggerSpaceModeFlash("English")
             }
             KeyAction.ExitEnglishMode -> {
                 session.clearPredictions()
@@ -2729,8 +3028,15 @@ class KeyboardController(
                 pendingFlickCrossTap = null
                 shift = ShiftState.OFF
                 englishMode = false
+                triggerSpaceModeFlash(NaviI18n.text(if (isMandarinMode) "普通話" else "上海閑話", uiScript))
             }
-            KeyAction.TallReturnBottom -> session.returnKey()
+            KeyAction.TallReturnBottom -> {
+                if (isInlineDictionarySearchActive && !session.isComposing) {
+                    closeDictionaryPanel()
+                } else {
+                    session.returnKey()
+                }
+            }
             KeyAction.Shift -> {
                 if (isSeparatorKeyActive) {
                     session.type("'")
@@ -2744,69 +3050,33 @@ class KeyboardController(
                     lastShiftTapMs = now
                 }
             }
-            KeyAction.Delete -> session.deleteBackward()
+            KeyAction.Delete -> {
+                if (isInlineDictionarySearchActive && !session.isComposing && dictionaryQuery.isEmpty()) {
+                    closeDictionaryPanel()
+                } else {
+                    session.deleteBackward()
+                }
+            }
             KeyAction.Space -> session.space()
-            KeyAction.ReturnKey -> session.returnKey()
+            KeyAction.ReturnKey -> {
+                if (isInlineDictionarySearchActive && !session.isComposing) {
+                    closeDictionaryPanel()
+                } else {
+                    session.returnKey()
+                }
+            }
             KeyAction.NextKeyboard -> onNextKeyboard?.invoke()
-            KeyAction.DismissKeyboard -> onDismissKeyboard?.invoke()
+            KeyAction.DismissKeyboard -> {
+                cancelSpaceModeFlash()
+                if (activePanel == ToolbarPanel.DICTIONARY || session.overrideOutput != null) {
+                    closeDictionaryPanel()
+                }
+                onDismissKeyboard?.invoke()
+            }
             is KeyAction.Mode -> mode = action.mode
             KeyAction.Spacer -> {}
         }
         if (!session.isComposing) isCandidatePanelExpanded = false
-        notifyStateChanged()
-    }
-
-    private fun handleDictionaryAction(action: KeyAction) {
-        when (action) {
-            is KeyAction.CharacterKey -> {
-                if (action.char == "´") {
-                    val last = dictionaryQuery.lastOrNull()
-                    if (last == null || !last.isLetter() || last.code >= 128) return
-                    dictionaryQuery += "´"
-                } else {
-                    dictionaryQuery += action.char.lowercase()
-                }
-                refreshDictionaryResults()
-            }
-            KeyAction.Shift -> {
-                if (dictionaryQuery.isNotEmpty() && !dictionaryQuery.endsWith("'") && !dictionaryQuery.endsWith("´")) {
-                    dictionaryQuery += "'"
-                    refreshDictionaryResults()
-                }
-            }
-            KeyAction.Delete -> {
-                if (dictionaryQuery.isNotEmpty()) {
-                    val lastCp = dictionaryQuery.codePointBefore(dictionaryQuery.length)
-                    dictionaryQuery = dictionaryQuery.substring(0, dictionaryQuery.length - Character.charCount(lastCp))
-                    refreshDictionaryResults()
-                } else {
-                    activePanel = null
-                }
-            }
-            KeyAction.Space -> {
-                dictionaryResults.firstOrNull()?.let { selectDictionaryEntry(it) }
-            }
-            KeyAction.ReturnKey -> activePanel = null
-            KeyAction.NextKeyboard -> onNextKeyboard?.invoke()
-            KeyAction.DismissKeyboard -> {
-                activePanel = null
-                onDismissKeyboard?.invoke()
-            }
-            is KeyAction.Mode -> mode = action.mode
-            KeyAction.EmojiKeyboard -> {
-                togglePanel(ToolbarPanel.EMOJI)
-                return
-            }
-            KeyAction.Kaomoji,
-            KeyAction.Spacer,
-            is KeyAction.T9Key,
-            KeyAction.T9Separator,
-            KeyAction.T9SeparatorOrKaomoji,
-            KeyAction.T9SelectSyllable,
-            KeyAction.T9EnglishMode,
-            KeyAction.ExitEnglishMode,
-            KeyAction.TallReturnBottom -> {}
-        }
         notifyStateChanged()
     }
 
@@ -2821,18 +3091,25 @@ class KeyboardController(
 
     fun togglePanel(panel: ToolbarPanel) {
         feedback.uiTap()
+        candidateDeleteMenu = null
         showsSecondaryMenu = false
         t9FlickPopup = null
         pendingFlickCrossTap = null
         if (activePanel == panel) {
             if (panel == ToolbarPanel.DICTIONARY) {
-                deactivateMandarinReverseLookup()
+                teardownDictionaryOverrideOutput()
+                committedReverseLookupBlocks = emptyList()
+                previewReverseLookupBlockIDs.clear()
+                dictionaryQuery = ""
+                dictionaryResults = emptyList()
             }
             activePanel = null
             return
         }
-        if (activePanel == ToolbarPanel.DICTIONARY) {
-            deactivateMandarinReverseLookup()
+        if (activePanel == ToolbarPanel.DICTIONARY || session.overrideOutput != null) {
+            teardownDictionaryOverrideOutput()
+            committedReverseLookupBlocks = emptyList()
+            previewReverseLookupBlockIDs.clear()
             dictionaryQuery = ""
             dictionaryResults = emptyList()
         }
@@ -2852,17 +3129,32 @@ class KeyboardController(
             ClipboardHistoryStore.shared.reload()
         }
         if (panel == ToolbarPanel.DICTIONARY) {
-            mode = KeyboardMode.LETTERS
-            dictionaryQuery = if (session.rawInput.isNotEmpty()) {
-                val input = session.rawInput
-                session.reset()
-                input
-            } else {
-                contextLookupCandidate ?: ""
+            if (englishMode) {
+                englishMode = false
             }
-            activePanel = panel
-            refreshDictionaryResults()
-            return
+            mode = KeyboardMode.LETTERS
+            shift = ShiftState.OFF
+            if (!isMandarinMode) {
+                val rawQuery = if (usesT9Grid || session.rawInput.any { it in '2'..'9' }) {
+                    session.preeditReading.replace(" ", "").replace("'", "")
+                } else {
+                    session.rawInput
+                }
+                session.clearComposing()
+                if (rawQuery.isNotEmpty()) {
+                    dictionaryQuery = rawQuery
+                } else if (dictionaryQuery.isEmpty()) {
+                    contextLookupCandidate?.let { dictionaryQuery = it }
+                }
+                wireDictionaryOverrideOutput()
+                activePanel = panel
+                refreshDictionaryResults()
+                return
+            } else {
+                session.overrideOutput = null
+                committedReverseLookupBlocks = emptyList()
+                previewReverseLookupBlockIDs.clear()
+            }
         }
         activePanel = panel
     }
@@ -2871,8 +3163,17 @@ class KeyboardController(
         get() = session.output?.contextTextForLookup
 
     fun setDictionaryQueryText(query: String) {
-        dictionaryQuery = query
-        refreshDictionaryResults()
+        session.clearComposing()
+        dictionaryMarkedText = ""
+        val adapter = dictionaryOutputAdapter
+        if (adapter != null && session.overrideOutput === adapter) {
+            adapter.markedText = ""
+            adapter.markedCursorOffset = null
+            adapter.text = query
+        } else {
+            dictionaryQuery = query
+            refreshDictionaryResults()
+        }
     }
 
     val formattedDictionaryQuery: String
@@ -2882,15 +3183,20 @@ class KeyboardController(
         }
 
     fun refreshDictionaryResults() {
-        val targetQuery = dictionaryQuery
+        val activeQuery = when {
+            dictionaryQuery.isNotEmpty() -> dictionaryQuery
+            !usesT9Grid && session.rawInput.isNotEmpty() -> session.rawInput
+            else -> ""
+        }
+        val expectedDictQuery = dictionaryQuery
         session.searchDictionary(
-            query = targetQuery,
+            query = activeQuery,
             limit = 40,
             script = script,
             toneKeyEnabled = toneKeyEnabled,
             strictToneInput = strictToneInput
         ) { results ->
-            if (activePanel == ToolbarPanel.DICTIONARY && !isMandarinReverseLookup && dictionaryQuery == targetQuery) {
+            if (activePanel == ToolbarPanel.DICTIONARY && !isMandarinMode && dictionaryQuery == expectedDictQuery) {
                 dictionaryResults = results
             }
         }
@@ -2898,6 +3204,7 @@ class KeyboardController(
 
     fun selectDictionaryEntry(entry: LexiconEntry) {
         feedback.candidateSelected()
+        teardownDictionaryOverrideOutput()
         session.insertLiteral(entry.text)
         activePanel = null
     }
@@ -2920,6 +3227,7 @@ class KeyboardController(
     }
 
     fun select(candidate: Candidate) {
+        candidateDeleteMenu = null
         flushPendingSpaceIfNeeded()
         flushPendingReturnIfNeeded()
         flushPendingVariantIfNeeded()
@@ -2939,6 +3247,7 @@ class KeyboardController(
     }
 
     fun dismissPredictions() {
+        candidateDeleteMenu = null
         showsKaomoji = false
         feedback.uiTap()
         session.clearPredictions()
@@ -2947,6 +3256,8 @@ class KeyboardController(
     }
 
     fun toggleScript() {
+        candidateDeleteMenu = null
+        cancelSpaceModeFlash()
         flushPendingSpaceIfNeeded()
         flushPendingReturnIfNeeded()
         flushPendingVariantIfNeeded()
@@ -2954,23 +3265,32 @@ class KeyboardController(
         commitPendingPresses()
         showsKaomoji = false
         feedback.uiTap()
-        when {
-            isMandarinReverseLookup -> {
-                val target = if (script == ScriptOutput.TRADITIONAL) ScriptOutput.SIMPLIFIED else ScriptOutput.TRADITIONAL
-                applyScript(target)
-                if (session.isComposing) {
-                    session.expandCandidatesIfNeeded()
-                }
+        session.clearPredictions()
+        if (activePanel == ToolbarPanel.DICTIONARY) {
+            englishMode = false
+            val target = if (script == ScriptOutput.TRADITIONAL) ScriptOutput.SIMPLIFIED else ScriptOutput.TRADITIONAL
+            applyScript(target)
+            if (session.isComposing) {
+                session.expandCandidatesIfNeeded()
             }
+            notifyStateChanged()
+            return
+        }
+        if (activePanel == ToolbarPanel.CLIPBOARD) {
+            activePanel = null
+        }
+        when {
             englishMode -> {
                 englishMode = false
                 applyScript(ScriptOutput.TRADITIONAL)
+                triggerSpaceModeFlash(NaviI18n.text(if (isMandarinMode) "普通話" else "上海閑話", uiScript))
             }
             script == ScriptOutput.TRADITIONAL -> applyScript(ScriptOutput.SIMPLIFIED)
             else -> {
                 if (session.isComposing) session.space()
                 session.clearPredictions()
                 englishMode = true
+                triggerSpaceModeFlash("English")
             }
         }
         notifyStateChanged()
@@ -2982,7 +3302,7 @@ class KeyboardController(
         session.updateEngineOptions { it.script = value }
         if (isInlineDictionarySearchActive) {
             refreshDictionaryResults()
-        } else if (isMandarinReverseLookup && committedReverseLookupBlocks.isNotEmpty()) {
+        } else if (isMandarinMode && committedReverseLookupBlocks.isNotEmpty()) {
             committedReverseLookupBlocks = committedReverseLookupBlocks.map { block ->
                 block.copy(text = session.engine.convertToActiveScript(block.traditionalText))
             }

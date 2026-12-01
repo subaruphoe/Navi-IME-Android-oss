@@ -50,6 +50,7 @@ import org.noadiah.navi.open.core.LetterLayout
 import org.noadiah.navi.open.core.ResolvedKeyTouch
 import org.noadiah.navi.open.core.ShiftState
 import org.noadiah.navi.open.core.T9FlickPopupState
+import org.noadiah.navi.open.core.ToolbarPanel
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -107,10 +108,10 @@ fun KeyboardKeysView(
     ) {
         val totalWidthDp = maxWidth.value.toDouble()
         val mode = model.mode
-        val letterLayout = model.letterLayout
+        val letterLayout = model.effectiveLetterLayout
         val usesT9Grid = model.usesT9Grid
         val englishMode = model.englishMode
-        val isReverseLookup = model.isMandarinReverseLookup
+        val isMandarinMode = model.isMandarinMode
         val isInlineDict = model.isInlineDictionarySearchActive
         val showsNextKey = model.showsNextKeyboardKey
         val showsToneKey = model.controller.showsToneKey
@@ -123,7 +124,7 @@ fun KeyboardKeysView(
             showsNextKey,
             letterLayout,
             englishMode,
-            isReverseLookup,
+            isMandarinMode,
             isInlineDict,
             showsToneKey,
             currencySymbol,
@@ -171,7 +172,16 @@ fun KeyboardKeysView(
             } else {
                 val targetSpec = rowSpecs[cIdx]
                 val act = targetSpec.action
-                val touch = if (resolver != null && !targetSpec.constantHitArea && !model.englishMode && act is KeyAction.CharacterKey && act.char.length == 1 && act.char[0].isLetter()) {
+                val touch = if (
+                    resolver != null &&
+                    !targetSpec.constantHitArea &&
+                    !model.englishMode &&
+                    model.shift == ShiftState.OFF &&
+                    (model.activePanel == null || model.activePanel == ToolbarPanel.DICTIONARY) &&
+                    act is KeyAction.CharacterKey &&
+                    act.char.length == 1 &&
+                    act.char[0].isLetter()
+                ) {
                     resolver.resolveTouch(
                         forOwn = act.char[0],
                         at = KeyPoint(relXInDp, relYInDp),
@@ -322,7 +332,10 @@ private fun touchResolverFor(
     val own = act.char[0]
     if (!own.isLetter()) return null
     return { local ->
-        if (model.englishMode || model.shift != ShiftState.OFF) {
+        if (model.englishMode ||
+            model.shift != ShiftState.OFF ||
+            (model.activePanel != null && model.activePanel != ToolbarPanel.DICTIONARY)
+        ) {
             null
         } else {
             resolver.resolveTouch(

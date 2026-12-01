@@ -135,16 +135,17 @@ class NaviT9AndParityTests {
         assertEquals("no''", session.preeditReading)
         assertTrue(out.text.isEmpty())
 
-        // 普通話九鍵反查
+        // 普通話九鍵雙軌模式
         session.reset()
-        controller.togglePanel(ToolbarPanel.DICTIONARY)
         controller.activateMandarinReverseLookup()
+        controller.togglePanel(ToolbarPanel.DICTIONARY)
         assertTrue(controller.usesT9Grid)
         for (digit in listOf("3", "6", "6", "4", "9", "4")) {
             controller.handle(KeyAction.T9Key(digit = digit, letters = ""))
         }
         assertTrue(session.candidates.take(5).any { it.traditionalText == "東西" })
         controller.togglePanel(ToolbarPanel.DICTIONARY)
+        controller.deactivateMandarinReverseLookup()
 
         // 標點鍵 `,。?!` 與字母鍵 2 ABC ~ 9 WXYZ 三／四向十字滑動輸出小寫字母，短按輸入數字
         val punctKey = controller.layout.rows[0].first { it.id == "t9.1.punct" }

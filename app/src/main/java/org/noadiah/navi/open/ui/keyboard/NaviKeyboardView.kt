@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -29,15 +30,24 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import org.noadiah.navi.open.core.NaviI18n
+import org.noadiah.navi.open.ui.NaviFonts
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
+import androidx.compose.ui.draw.shadow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -107,7 +117,7 @@ fun NaviKeyboardView(
                     val theme = currentNaviKeyboardTheme()
                     val showsT9Syllables = model.showsT9SyllableBar
                     val showsDictionaryPopup = model.activePanel == ToolbarPanel.DICTIONARY
-                    val isReverseLookup = model.isMandarinReverseLookup
+                    val isMandarinMode = model.isMandarinMode
                     val baseBottomPadding = (bottomPadding ?: theme.dimensions.bottomPadding.dp).coerceAtLeast(6.dp)
                     val systemBottomInset = if (appliesNavigationBarsPadding) {
                         rememberImeSystemBottomInset()
@@ -123,10 +133,10 @@ fun NaviKeyboardView(
                     LaunchedEffect(
                         showsT9Syllables,
                         showsDictionaryPopup,
-                        isReverseLookup,
+                        isMandarinMode,
                         baseTheme.skin,
                         model.layoutClass,
-                        model.letterLayout,
+                        model.effectiveLetterLayout,
                         model.usesT9Grid
                     ) {
                         model.onPreferredHeightChange?.invoke(
@@ -196,9 +206,97 @@ fun NaviKeyboardView(
                         }
 
                         VariantMenuOverlay(model = model, theme = theme)
+                        CandidateDeleteMenuOverlay(model = model, theme = theme)
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * 長按候選列／候選面板中的個人記憶詞時，自候選上方彈起的「刪脫」浮動按鈕。
+ */
+@Composable
+private fun BoxScope.CandidateDeleteMenuOverlay(
+    model: KeyboardViewModel,
+    theme: NaviKeyboardTheme
+) {
+    val menu = model.candidateDeleteMenu ?: return
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    var containerWidthPx by remember { mutableStateOf(0f) }
+    var containerHeightPx by remember { mutableStateOf(0f) }
+
+    Box(
+        modifier = Modifier
+            .matchParentSize()
+            .zIndex(20f)
+            .onGloballyPositioned { coords ->
+                origin = coords.boundsInRoot().topLeft
+                containerWidthPx = coords.size.width.toFloat()
+                containerHeightPx = coords.size.height.toFloat()
+            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { model.dismissCandidateDeleteMenu() }
+            )
+    ) {
+        if (containerWidthPx <= 0f) return@Box
+        val density = LocalDensity.current
+        val pillWidthPx = with(density) { 96.dp.toPx() }
+        val pillHeightPx = with(density) { 36.dp.toPx() }
+        val marginPx = with(density) { 12.dp.toPx() }
+        val gapPx = with(density) { 5.dp.toPx() }
+        val minTopThresholdPx = with(density) { 24.dp.toPx() }
+
+        val localLeft = menu.leftPx - origin.x
+        val localTop = menu.topPx - origin.y
+        val localMidX = localLeft + menu.widthPx * 0.5f
+        val localBottom = localTop + menu.heightPx
+
+        val targetLeft = (localMidX - pillWidthPx * 0.5f)
+            .coerceIn(marginPx, (containerWidthPx - marginPx - pillWidthPx).coerceAtLeast(marginPx))
+        val placesAbove = localTop >= minTopThresholdPx
+        val desiredTop = if (placesAbove) {
+            (localTop - gapPx - pillHeightPx).coerceAtLeast(with(density) { 2.dp.toPx() })
+        } else {
+            localBottom + gapPx
+        }
+        val targetTop = desiredTop.coerceIn(
+            with(density) { 2.dp.toPx() },
+            (containerHeightPx - pillHeightPx - with(density) { 8.dp.toPx() }).coerceAtLeast(with(density) { 2.dp.toPx() })
+        )
+
+        val deleteColor = Color(0xFFE53935)
+        Row(
+            modifier = Modifier
+                .offset { IntOffset(targetLeft.roundToInt(), targetTop.roundToInt()) }
+                .height(36.dp)
+                .widthIn(min = 96.dp)
+                .shadow(elevation = 8.dp, shape = CircleShape, ambientColor = theme.keyShadowColor)
+                .clip(CircleShape)
+                .background(color = theme.variantMenuFill, shape = CircleShape)
+                .border(width = 0.8.dp, color = theme.keyBorderColor, shape = CircleShape)
+                .clickable { model.confirmDeleteUserMemoryCandidate() }
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.DeleteOutline,
+                contentDescription = null,
+                tint = deleteColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = NaviI18n.text("刪脫", model.uiScript),
+                fontSize = 15.sp,
+                fontFamily = theme.fontFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = deleteColor
+            )
         }
     }
 }
@@ -324,7 +422,7 @@ fun T9SyllableStripView(
             val isHighlighted = isSelecting && index == highlightedIdx
             Box(
                 modifier = Modifier
-                    .height(24.dp)
+                    .height(26.dp)
                     .clip(CircleShape)
                     .let { mod ->
                         if (isHighlighted) {
@@ -343,8 +441,8 @@ fun T9SyllableStripView(
             ) {
                 Text(
                     text = option.text,
-                    fontSize = 16.5.sp,
-                    fontFamily = theme.fontFamily,
+                    fontSize = 15.5.sp,
+                    fontFamily = NaviFonts.latinSans,
                     fontWeight = if (isHighlighted) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (isHighlighted) theme.primaryCandidateTextColor else theme.primaryTextColor,
                     maxLines = 1,

@@ -40,6 +40,9 @@ sealed class CandidateKind {
 
     /** 由漢語拼音混打／反查得到（輸入的是普通話拼音）。 */
     data object Mandarin : CandidateKind()
+
+    /** 輕量高置信英語詞彙命中（直接輸出英文，不寫入中文打字記憶）。 */
+    data object English : CandidateKind()
 }
 
 /** 候選詞。 */
@@ -52,6 +55,7 @@ data class Candidate(
     val matchedInput: String,
     val comment: String? = null,
     val kind: CandidateKind = CandidateKind.Lexicon,
+    val wuReading: String? = null,
     val isUserMemory: Boolean = false
 ) {
     val id: String get() = "$text|$reading|$matchedInput"
@@ -65,6 +69,7 @@ data class Candidate(
             matchedInput == other.matchedInput &&
             comment == other.comment &&
             kind == other.kind &&
+            wuReading == other.wuReading &&
             isUserMemory == other.isUserMemory &&
             id == other.id
     }
@@ -76,6 +81,7 @@ data class Candidate(
         result = 31 * result + matchedInput.hashCode()
         result = 31 * result + (comment?.hashCode() ?: 0)
         result = 31 * result + kind.hashCode()
+        result = 31 * result + (wuReading?.hashCode() ?: 0)
         result = 31 * result + isUserMemory.hashCode()
         result = 31 * result + id.hashCode()
         return result
@@ -210,6 +216,9 @@ interface InputEngine {
 
     fun undoLastSelection() {}
 
+    /** 從用戶打字記憶中刪除指定自組詞候選並刷新引擎快取。 */
+    fun removeUserMemoryCandidate(candidate: Candidate): Boolean = false
+
     fun predictions(afterContext: String, limit: Int = 24): List<Candidate> = emptyList()
 
     /** 預熱快取與索引（於背景調用），避免首次按鍵、上屏時的冷啟動卡頓。 */
@@ -220,4 +229,9 @@ interface InputEngine {
 
     /** 立即寫入尚未存檔的用戶記憶（鍵盤收起、App 進入背景時調用）。 */
     fun flushMemory() {}
+}
+
+/** 零 I/O 首幀佔位引擎：供服務與預覽畫面在背景載入正式 SQLite 詞庫前瞬時完成主線程初始化。 */
+object EmptyBootstrapEngine : InputEngine {
+    override fun candidates(input: String, limit: Int): List<Candidate> = emptyList()
 }

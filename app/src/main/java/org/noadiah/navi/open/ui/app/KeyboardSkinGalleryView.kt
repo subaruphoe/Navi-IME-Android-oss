@@ -158,8 +158,7 @@ fun KeyboardSkinGalleryView(
 
     DisposableEffect(previewModel) {
         onDispose {
-            previewModel.session.flushMemory()
-            (previewModel.session.engine as? AutoCloseable)?.close()
+            previewModel.session.closeEngineSafely()
         }
     }
 

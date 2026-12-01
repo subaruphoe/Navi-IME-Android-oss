@@ -317,15 +317,15 @@ enum class LexiconDomain(val rawValue: String) {
 
     val subtitle: String
         get() = when (this) {
-            MEDICINE -> "中西藥名、抗生素、慢病藥、靶向藥搭常用醫療術語"
-            RELIGION -> "佛教、基督宗教、猶太教、道教、伊斯蘭教搭傳統術數詞彙"
-            NAMES -> "古今歷史名人、學者、作家搭上海文化人物"
-            COMPUTING -> "軟硬體、寫程序、網路、系統搭資料庫"
-            SCIENCE_TECH -> "人工智能、半導體、航太、理化生醫搭現代工程"
-            BUSINESS -> "金融、財經、貿易、會計、投資搭企業管理"
-            LAW -> "民商法、刑法、打官司、法條術語搭司法實務"
-            LINGUISTICS -> "語音、音系、漢語音韻、方言調查搭句法語義術語"
-            SLANG -> "網路流行語、衝浪熱梗、職場黑話搭二次元詞彙"
+            MEDICINE -> "中西藥名、抗生素、慢病藥、靶向藥搭常用醫療術語。"
+            RELIGION -> "佛教、基督宗教、猶太教、道教、伊斯蘭教搭傳統術數詞彙。"
+            NAMES -> "古今歷史名人、學者、作家搭上海文化人物。"
+            COMPUTING -> "軟硬體、寫程序、網路、系統搭資料庫。"
+            SCIENCE_TECH -> "人工智能、半導體、航太、理化生醫搭現代工程。"
+            BUSINESS -> "金融、財經、貿易、會計、投資搭企業管理。"
+            LAW -> "民商法、刑法、打官司、法條術語搭司法實務。"
+            LINGUISTICS -> "語音、音系、漢語音韻、方言調查搭句法語義術語。"
+            SLANG -> "網路流行語、衝浪熱梗、職場黑話搭二次元詞彙。"
         }
 
     fun subtitle(script: ScriptOutput): String = NaviI18n.text(subtitle, script)
@@ -736,6 +736,7 @@ object NaviSettingsKey {
     const val currentRomanizationIntroVersion = 2
     const val scheme = "navi.scheme"
     const val mandarinPinyin = "navi.mandarinPinyin"
+    const val mandarinShowWuReading = "navi.mandarin.showWuReading"
     const val inlinePreedit = "navi.inlinePreedit"
     const val longPressReturnForNewline = "navi.longPressReturnForNewline"
     const val keyCallouts = "navi.keyCallouts"
@@ -794,6 +795,7 @@ object NaviSettingsKey {
     const val APP_ICON = appIcon
     const val SCHEME = scheme
     const val MANDARIN_PINYIN = mandarinPinyin
+    const val MANDARIN_SHOW_WU_READING = mandarinShowWuReading
     const val INLINE_PREEDIT = inlinePreedit
     const val KEY_CALLOUTS = keyCallouts
     const val KEYBOARD_SKIN = keyboardSkin

@@ -42,7 +42,7 @@ class NaviBackupAgent : BackupAgentHelper() {
     ) {
         NaviRepository.ensureInitialized(this)
         try {
-            val memory = UserMemoryStore(NaviSettingsStore.defaults)
+            val memory = NaviRepository.sharedMemoryStore(this)
             memory.flush()
             if (NaviSettingsStore.defaults.getBoolean(NaviSettingsKey.CLOUD_AUTO_BACKUP, true)) {
                 val stats = memory.stats()

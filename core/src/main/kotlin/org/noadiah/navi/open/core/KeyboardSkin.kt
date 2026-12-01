@@ -19,8 +19,8 @@ enum class KeyboardSkinID(val rawValue: String) {
 
     val subtitle: String
         get() = when (this) {
-            SYSTEM -> "跟牢 Material You 系統配色，乾淨清爽"
-            TANAKH -> "素雅古卷羊皮紙，配書卷襯線搭朱砂印章"
+            SYSTEM -> "跟牢 Material You 系統配色，乾淨清爽。"
+            TANAKH -> "素雅古卷羊皮紙，配書卷襯線搭朱砂印章。"
         }
 
     fun subtitle(script: ScriptOutput): String = NaviI18n.text(subtitle, script)

@@ -33,8 +33,8 @@ object NaviRepository {
     private const val EXPECTED_T9_SCHEMA_VERSION = 2
     private const val DB_STAMP_KEY = "navi.db.stamp.v4"
     private const val T9_DB_STAMP_KEY = "navi.t9db.stamp.v2"
-    private const val DB_HASH_TAG = "15fff19d"
-    private const val T9_DB_HASH_TAG = "b78604fa"
+    private const val DB_HASH_TAG = "625cc666"
+    private const val T9_DB_HASH_TAG = "5e81e192"
 
     @Volatile
     private var initialized = false
@@ -50,6 +50,11 @@ object NaviRepository {
         private set
 
     private val t9DbLock = Any()
+    private val memoryLock = Any()
+    @Volatile
+    private var sharedMemoryInstance: UserMemoryStore? = null
+
+    @Volatile
     private var cachedGroups: List<FunctionWordGroup>? = null
     private val clipboardGeneration = AtomicInteger(1)
     private var lastObservedClipTimestamp: Long = -1L
@@ -166,7 +171,7 @@ object NaviRepository {
                     kotlinx.coroutines.runBlocking {
                         DomainPackManager.shared.migrateInstalledPacksIfNeeded(db)
                     }
-                    val mem = UserMemoryStore(NaviSettingsStore.defaults)
+                    val mem = sharedMemoryStore(appContext)
                     if (mem.needsLexiconMigration) {
                         NaviLexiconEngine(
                             databaseFile = db,
@@ -299,15 +304,36 @@ object NaviRepository {
         }
     }
 
+    /**
+     * 取得全進程共用的持久化 `UserMemoryStore` 單例（綁定 `NaviSettingsStore.defaults` 與 `filesDir/NaviMemory/typing_memory.json`）。
+     * 輸入法服務、皮膚試打頁與設定頁共用同一實例，確保新組詞即時可見並原子落盤。
+     */
+    fun sharedMemoryStore(context: Context? = null): UserMemoryStore {
+        context?.let { ensureInitialized(it) }
+        sharedMemoryInstance?.let { return it }
+        return synchronized(memoryLock) {
+            sharedMemoryInstance ?: UserMemoryStore(NaviSettingsStore.defaults).also {
+                sharedMemoryInstance = it
+            }
+        }
+    }
+
+    /** 非阻塞讀取目前已載入的記憶統計（若單例尚未於背景初始化完成，先回傳空統計以免阻塞主線程）。 */
+    fun peekMemoryStats(): UserMemoryStore.Stats =
+        sharedMemoryInstance?.stats() ?: UserMemoryStore.Stats()
+
+    /** 僅供背景執行緒呼叫：解壓校驗 SQLite 並建立完整 `NaviLexiconEngine`（掛載共用持久化 `UserMemoryStore`）。 */
     fun makeEngine(context: Context, options: EngineOptions = EngineOptions.load()): InputEngine {
         ensureInitialized(context)
         val appContext = context.applicationContext
-        val db = databaseFile
+        val mem = sharedMemoryStore(appContext)
+        val db = databaseFile ?: prepareDatabaseFile(appContext)
         if (db != null && db.exists()) {
             return try {
                 NaviLexiconEngine(
                     databaseFile = db,
                     options = options,
+                    memory = mem,
                     t9DatabaseFileProvider = { prepareT9DatabaseFile(appContext) }
                 )
             } catch (_: Throwable) {

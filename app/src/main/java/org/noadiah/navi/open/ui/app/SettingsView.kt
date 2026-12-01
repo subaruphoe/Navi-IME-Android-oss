@@ -35,11 +35,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -107,6 +111,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -142,6 +149,8 @@ import org.noadiah.navi.open.data.AppIconManager
 import org.noadiah.navi.open.data.NaviBackupAgent
 import org.noadiah.navi.open.data.NaviRepository
 import org.noadiah.navi.open.ui.keyboard.AndroidHapticKeyFeedback
+import org.noadiah.navi.open.ui.keyboard.MandarinModeSwitchSymbol
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.Dispatchers
@@ -310,6 +319,9 @@ private fun MainSettingsPage(
     var mandarinPinyin by remember(combinedTick) {
         mutableStateOf(store.getBoolean(NaviSettingsKey.MANDARIN_PINYIN, true))
     }
+    var mandarinShowWuReading by remember(combinedTick) {
+        mutableStateOf(store.getBoolean(NaviSettingsKey.MANDARIN_SHOW_WU_READING, false))
+    }
     var inlinePreedit by remember(combinedTick) {
         mutableStateOf(store.getBoolean(NaviSettingsKey.INLINE_PREEDIT, true))
     }
@@ -361,7 +373,31 @@ private fun MainSettingsPage(
         LexiconDomain.entries.filter { enabledDomains.contains(it) }.joinToString("、") { it.title(script) }
     }
 
-    val memoryStats = remember(combinedTick) { UserMemoryStore(store).stats() }
+    var memoryStats by remember { mutableStateOf(NaviRepository.peekMemoryStats()) }
+    LaunchedEffect(combinedTick) {
+        memoryStats = withContext(Dispatchers.IO) {
+            val mem = NaviRepository.sharedMemoryStore(context)
+            mem.flush()
+            mem.stats()
+        }
+    }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    val mem = NaviRepository.sharedMemoryStore(context)
+                    mem.flush()
+                    val latest = mem.stats()
+                    withContext(Dispatchers.Main) {
+                        memoryStats = latest
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val memorySummary = if (memoryStats.wordCount == 0 && memoryStats.bigramCount == 0) {
         t("暫時嘸沒記錄")
     } else {
@@ -385,7 +421,7 @@ private fun MainSettingsPage(
     val inputFooterText = buildList {
         if (toneKeyEnabled) {
             add(t("儂好撳「´」來指定陰平調个字。"))
-            add(t("開啓聲調撳鈕之後，弗好再用 mh- / nh- / lh- 打次濁轉清个字，假使要指定，儂需要撳聲調撳鈕"))
+            add(t("開啓聲調撳鈕之後，弗好再用 mh- / nh- / lh- 打次濁轉清个字，假使要指定，儂需要撳聲調撳鈕。"))
         }
         if (enhancedTypoCorrection) {
             add(t("增強糾錯開啓个辰光會得動態調整鍵盤響應。"))
@@ -561,14 +597,100 @@ private fun MainSettingsPage(
                     )
                 }
 
-                // 4. 普通話（僅保留單一開關「混打漢語拼音」，對齊 iOS Build 24 §6）
-                SettingsSection(header = t("普通話")) {
+                // 4. 普通話（附 beta 標記、上海話讀音標註開關與雙圖示用法註腳）
+                SettingsSection(
+                    headerContent = {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = t("普通話"),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "beta",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .background(
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        shape = CircleShape
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    },
+                    footerContent = {
+                        val footerColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        val annotatedFooter = buildAnnotatedString {
+                            append(t("儂好撳"))
+                            append(" ")
+                            appendInlineContent("modeIcon", "[mode]")
+                            append(" ")
+                            append(t("進入普通話輸入模式，撳"))
+                            append(" ")
+                            appendInlineContent("dictIcon", "[dict]")
+                            append(" ")
+                            append(t("來看完整个上海閑話發音。"))
+                        }
+                        val inlineMap = mapOf(
+                            "modeIcon" to InlineTextContent(
+                                Placeholder(
+                                    width = 14.sp,
+                                    height = 14.sp,
+                                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                                )
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    MandarinModeSwitchSymbol(tint = footerColor, modifier = Modifier.size(13.5.dp))
+                                }
+                            },
+                            "dictIcon" to InlineTextContent(
+                                Placeholder(
+                                    width = 14.sp,
+                                    height = 14.sp,
+                                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                                )
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
+                                        contentDescription = null,
+                                        tint = footerColor,
+                                        modifier = Modifier.size(13.5.dp)
+                                    )
+                                }
+                            }
+                        )
+                        Text(
+                            text = annotatedFooter,
+                            inlineContent = inlineMap,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = footerColor,
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        )
+                    }
+                ) {
                     SettingsSwitchRow(
                         title = t("混打漢語拼音"),
                         checked = mandarinPinyin,
                         onCheckedChange = {
                             mandarinPinyin = it
                             store.setBoolean(NaviSettingsKey.MANDARIN_PINYIN, it)
+                            onSettingsChanged()
+                        }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    SettingsSwitchRow(
+                        title = t("普通話候選顯示上海話讀音"),
+                        checked = mandarinShowWuReading,
+                        onCheckedChange = {
+                            mandarinShowWuReading = it
+                            store.setBoolean(NaviSettingsKey.MANDARIN_SHOW_WU_READING, it)
                             onSettingsChanged()
                         }
                     )
@@ -783,17 +905,17 @@ private fun TypingMethodSettingsPage(
 
     val nasalMedialFooter = if (nasalState.nasalMedial) {
         when (scheme) {
-            RomanizationScheme.WUGNIU -> t("鼻介音簡打：gn- 後頭好省脫介音 -i-，全拼照樣好打（譬如 娘 gnan、元 gnoe、女 gnu）")
-            RomanizationScheme.YAHWE -> t("鼻介音簡打：ny- 後頭好省脫介音 -i-，全拼照樣好打（譬如 娘 nyan、元 nyoe、女 nyu）")
-            RomanizationScheme.QIAN_NAIRONG -> t("鼻介音簡打：nyuoe 好省脫介音 -u-，全拼照樣好打（譬如 元 nyoe、軟 nyoe）")
+            RomanizationScheme.WUGNIU -> t("鼻介音簡打：gn- 後頭好省脫介音 -i-，全拼照樣好打（譬如 娘 gnan、元 gnoe、女 gnu）。")
+            RomanizationScheme.YAHWE -> t("鼻介音簡打：ny- 後頭好省脫介音 -i-，全拼照樣好打（譬如 娘 nyan、元 nyoe、女 nyu）。")
+            RomanizationScheme.QIAN_NAIRONG -> t("鼻介音簡打：nyuoe 好省脫介音 -u-，全拼照樣好打（譬如 元 nyoe、軟 nyoe）。")
         }
     } else null
 
     val palatalNasalFooter = if (scheme != RomanizationScheme.QIAN_NAIRONG && nasalState.palatalNasal) {
         if (scheme == RomanizationScheme.YAHWE) {
-            t("鼻音省略：nyi- 好簡打做 ni-（譬如 人 nin、娘 nian、女 niu），開啟後 ny 照普通字母分詞")
+            t("鼻音省略：nyi- 好簡打做 ni-（譬如 人 nin、娘 nian、女 niu），開啟後 ny 照普通字母分詞。")
         } else {
-            t("鼻音省略：gni- 好簡打做 ni-（譬如 人 nin、娘 nian、女 niu），開啟後 gn 照普通字母分詞")
+            t("鼻音省略：gni- 好簡打做 ni-（譬如 人 nin、娘 nian、女 niu），開啟後 gn 照普通字母分詞。")
         }
     } else null
 
@@ -842,7 +964,7 @@ private fun TypingMethodSettingsPage(
                 if (scheme != RomanizationScheme.QIAN_NAIRONG) {
                     SettingsSection(
                         footer = if (affricateShorthand) {
-                            t("擦音簡打：ts / tsh / zh 用 tz / ts / z 打（譬如 早 tzau、草 tsau、尋 zin）")
+                            t("擦音簡打：ts / tsh / zh 用 tz / ts / z 打（譬如 早 tzau、草 tsau、尋 zin）。")
                         } else null
                     ) {
                         SettingsSwitchRow(
@@ -1337,42 +1459,42 @@ fun AccentSettingsScreen(
                 SettingsSection(header = t("新派合流")) {
                     SettingsSubtitleSwitchRow(
                         title = t("約一弗分"),
-                        subtitle = t("-iaq 搭 -iq 合併"),
+                        subtitle = t("-iaq 搭 -iq 合併。"),
                         checked = options.mergesIaqIq,
                         onCheckedChange = { saveOptions(options.copy(mergesIaqIq = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("打黨弗分"),
-                        subtitle = t("-an 搭 -aon 合併，譬如「打」「黨」"),
+                        subtitle = t("-an 搭 -aon 合併，譬如「打」「黨」。"),
                         checked = options.mergesAonAn,
                         onCheckedChange = { saveOptions(options.copy(mergesAonAn = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("月肉弗分"),
-                        subtitle = t("-iuq 搭 -ioq 合併"),
+                        subtitle = t("-iuq 搭 -ioq 合併。"),
                         checked = options.mergesIuhIoh,
                         onCheckedChange = { saveOptions(options.copy(mergesIuhIoh = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("格割弗分"),
-                        subtitle = t("-aq 搭 -eq 合併"),
+                        subtitle = t("-aq 搭 -eq 合併。"),
                         checked = options.mergesAhEh,
                         onCheckedChange = { saveOptions(options.copy(mergesAhEh = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("齊其弗分"),
-                        subtitle = t("zi- 搭 ji- 合併"),
+                        subtitle = t("zi- 搭 ji- 合併。"),
                         checked = options.mergesZhiJi,
                         onCheckedChange = { saveOptions(options.copy(mergesZhiJi = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("乾官弗分"),
-                        subtitle = t("-oe 搭 -uoe 合併"),
+                        subtitle = t("-oe 搭 -uoe 合併。"),
                         checked = options.mergesUoeOe,
                         onCheckedChange = { saveOptions(options.copy(mergesUoeOe = it)) }
                     )
@@ -1381,28 +1503,28 @@ fun AccentSettingsScreen(
                 SettingsSection(header = t("中派合流")) {
                     SettingsSubtitleSwitchRow(
                         title = t("衣煙弗分"),
-                        subtitle = t("-i 搭 -ie 合併，譬如「衣」「煙」、「梯」「天」"),
+                        subtitle = t("-i 搭 -ie 合併，譬如「衣」「煙」、「梯」「天」。"),
                         checked = options.mergesIeI,
                         onCheckedChange = { saveOptions(options.copy(mergesIeI = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("八百弗分"),
-                        subtitle = t("-aeq 搭 -aq 合併，譬如「八」「百」"),
+                        subtitle = t("-aeq 搭 -aq 合併，譬如「八」「百」。"),
                         checked = options.mergesAehAh,
                         onCheckedChange = { saveOptions(options.copy(mergesAehAh = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("來蘭弗分"),
-                        subtitle = t("-e 搭 -ae 合併，譬如「來」「蘭」"),
+                        subtitle = t("-e 搭 -ae 合併，譬如「來」「蘭」。"),
                         checked = options.mergesAeE,
                         onCheckedChange = { saveOptions(options.copy(mergesAeE = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("司書弗分"),
-                        subtitle = t("-y 搭 -yu 合併，譬如「司」「書」"),
+                        subtitle = t("-y 搭 -yu 合併，譬如「司」「書」。"),
                         checked = displayedYuY,
                         enabled = canEditYuY,
                         onCheckedChange = {
@@ -1414,35 +1536,35 @@ fun AccentSettingsScreen(
                 SettingsSection(header = t("連讀搭方言擴展")) {
                     SettingsSubtitleSwitchRow(
                         title = t("國骨弗分"),
-                        subtitle = t("-oq 搭 -ueq 合併，譬如「國」「骨」"),
+                        subtitle = t("-oq 搭 -ueq 合併，譬如「國」「骨」。"),
                         checked = options.mergesUeqOq,
                         onCheckedChange = { saveOptions(options.copy(mergesUeqOq = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("流音容錯"),
-                        subtitle = t("「地上」「衣裳」裏向 zaon 弱化做 laon"),
+                        subtitle = t("「地上」「衣裳」裏向 zaon 弱化做 laon。"),
                         checked = options.mergesZaonLaon,
                         onCheckedChange = { saveOptions(options.copy(mergesZaonLaon = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("弱化容錯"),
-                        subtitle = t("「謝謝」「好像」裏向 zia 弱化做 ya"),
+                        subtitle = t("「謝謝」「好像」裏向 zia 弱化做 ya。"),
                         checked = options.mergesZiaYa,
                         onCheckedChange = { saveOptions(options.copy(mergesZiaYa = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("脣音容錯"),
-                        subtitle = t("容許 v- 搭 w- 有條件弗分，譬如「舞 wu」「吳 vu」「維 we」"),
+                        subtitle = t("容許 v- 搭 w- 有條件弗分，譬如「舞 wu」「吳 vu」「維 we」。"),
                         checked = options.labialVW,
                         onCheckedChange = { saveOptions(options.copy(labialVW = it)) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     SettingsSubtitleSwitchRow(
                         title = t("蘇州口音"),
-                        subtitle = t("擦音後 -oe 搭 -e 有條件合併，譬如「歲 se」「最 tse」「脆 tshe」"),
+                        subtitle = t("擦音後 -oe 搭 -e 有條件合併，譬如「歲 se」「最 tse」「脆 tshe」。"),
                         checked = options.suzhouOeE,
                         onCheckedChange = { saveOptions(options.copy(suzhouOeE = it)) }
                     )
@@ -1678,7 +1800,7 @@ private fun TypingMemorySettingsPage(
 ) {
     val context = LocalContext.current
     val prefStore = NaviSettingsStore.defaults
-    val memoryStore = remember { UserMemoryStore(prefStore) }
+    val memoryStore = remember { NaviRepository.sharedMemoryStore(context) }
     val scope = rememberCoroutineScope()
     fun t(key: String) = NaviI18n.text(key, script)
 
@@ -1692,6 +1814,7 @@ private fun TypingMemorySettingsPage(
     var pendingImportData by remember { mutableStateOf<ByteArray?>(null) }
 
     suspend fun migrateIfNeeded(): UserMemoryStore.Stats = withContext(Dispatchers.IO) {
+        memoryStore.flush()
         memoryStore.reloadIfNeeded()
         val db = NaviRepository.databaseFile
         if (db != null && db.exists() && memoryStore.needsLexiconMigration) {
@@ -1900,7 +2023,9 @@ private fun TypingMemorySettingsPage(
                     )
                 }
 
-                SettingsSection {
+                SettingsSection(
+                    footer = t("打字个辰光，儂好撳牢記憶來个候選字來刪脫伊。")
+                ) {
                     SettingsNavRow(
                         title = t("記牢个詞條"),
                         value = "$learnedCount $wordUnit",
@@ -2074,10 +2199,15 @@ private fun LearnedWordsListPage(
     onBack: () -> Unit,
     onSettingsChanged: () -> Unit
 ) {
-    val store = remember { UserMemoryStore(NaviSettingsStore.defaults) }
+    val context = LocalContext.current
+    val store = remember { NaviRepository.sharedMemoryStore(context) }
     fun t(key: String) = NaviI18n.text(key, script)
 
     var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { store.flush() }
+        tick += 1
+    }
     val entries = remember(tick) { store.allLearnedEntries(limit = 1500) }
     val activeOptions = remember(tick) { EngineOptions.load() }
 
@@ -2123,10 +2253,19 @@ private fun LearnedWordsListPage(
                 } else {
                     SettingsSection(footer = t("左滑詞條好單獨揩脫記錯个詞。")) {
                         entries.forEachIndexed { idx, entry ->
-                            val formattedReading = if (entry.reading.isEmpty()) {
-                                entry.inputKey
-                            } else {
-                                Wugniu.displayReading(
+                            val isMandarin = entry.inputKey.startsWith("md:") || entry.inputKey.startsWith("mdt9:")
+                            val formattedReading = when {
+                                isMandarin -> {
+                                    if (entry.reading.isNotEmpty()) {
+                                        entry.reading
+                                    } else if (entry.inputKey.startsWith("mdt9:")) {
+                                        entry.inputKey.removePrefix("mdt9:")
+                                    } else {
+                                        entry.inputKey.removePrefix("md:")
+                                    }
+                                }
+                                entry.reading.isEmpty() -> entry.inputKey
+                                else -> Wugniu.displayReading(
                                     reading = entry.reading,
                                     distinguishesTsiedoe = activeOptions.distinguishesTsiedoe,
                                     accent = activeOptions.accent,
@@ -2176,6 +2315,21 @@ private fun LearnedWordsListPage(
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = FontWeight.Medium
                                     )
+                                    if (isMandarin) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "普",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .background(
+                                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                                    shape = CircleShape
+                                                )
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = formattedReading,
@@ -2712,7 +2866,9 @@ private fun AboutInfoPage(
                         Triple(t("Rime 吳語·上海話輸入方案"), "rime/rime-wugniu", "https://github.com/rime/rime-wugniu"),
                         Triple(t("上海話口語加權詞頻表"), "Verbavia · doi:10.6084/m9.figshare.34001649", "https://figshare.com/articles/dataset/Shanghainese_Word_Frequency_v1_0_a_spoken-weighted_frequency_list_with_rank_uncertainty/34001649?file=69360885"),
                         Triple(t("吳拼詞庫搭蘇滬詞表"), "SiqYin/wugniu_suwu (wuphin)", "https://github.com/SiqYin/wugniu_suwu"),
+                        Triple(t("Rime 霧凇拼音語料"), "iDvel/rime-ice", "https://github.com/iDvel/rime-ice"),
                         Triple(t("Rime 明月拼音搭八股文語料"), "rime/rime-luna-pinyin · rime-essay", "https://github.com/rime/rime-luna-pinyin"),
+                        Triple(t("AOSP 英文詞頻表"), "Android Open Source Project (LatinIME)", "https://android.googlesource.com/platform/packages/inputmethods/LatinIME/"),
                         Triple(t("OpenCC 開放中文轉換"), "BYVoid/OpenCC", "https://github.com/BYVoid/OpenCC"),
                         Triple(t("THUOCL 清華開放中文詞庫"), "thuocl.thunlp.org", "http://thuocl.thunlp.org/"),
                         Triple(t("Plangothic 遍黑體擴展字型 (SIL OFL 1.1)"), "Plangothic-Project", "https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic-Project")
@@ -2765,10 +2921,14 @@ private fun AboutInfoPage(
 private fun SettingsSection(
     header: String? = null,
     footer: String? = null,
+    headerContent: (@Composable () -> Unit)? = null,
+    footerContent: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (!header.isNullOrEmpty()) {
+        if (headerContent != null) {
+            headerContent()
+        } else if (!header.isNullOrEmpty()) {
             Text(
                 text = header,
                 style = MaterialTheme.typography.labelLarge,
@@ -2785,7 +2945,9 @@ private fun SettingsSection(
                 ),
             content = content
         )
-        if (!footer.isNullOrEmpty()) {
+        if (footerContent != null) {
+            footerContent()
+        } else if (!footer.isNullOrEmpty()) {
             Text(
                 text = footer,
                 style = MaterialTheme.typography.bodySmall,

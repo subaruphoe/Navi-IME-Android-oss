@@ -756,9 +756,9 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
         isUserMemory = e.source == "user"
     )
 
-    val normSelectionKey: String = run {
+    val normSelectionKey: String? = run {
         val cleaned = parsed.raw.filter { it in 'a'..'z' || it in '2'..'9' }.joinToString("")
-        if (cleaned.isEmpty()) "" else if (parsed.hasAnyDigits) "t9:$cleaned" else cleaned
+        if (cleaned.isEmpty()) null else if (parsed.hasAnyDigits) "t9:$cleaned" else cleaned
     }
 
     val fullSpans = spansByStart[0].filter { it.endUnit == uCount }
@@ -793,21 +793,40 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
         isSingleUnitInput = uCount == 1
     )
 
-    val acronymEntries: List<NaviLexiconEngine.Entry> = if (parsed.isPureDigitsWithoutTone && uCount in 2..5) {
+    val rawAcronymEntries: List<NaviLexiconEngine.Entry> = if (parsed.isPureDigitsWithoutTone && uCount in 2..5) {
         t9AcronymWords(parsed.firstDigitChunk, 16)
     } else {
         emptyList()
     }
+    val acronymEntries: List<NaviLexiconEngine.Entry> = if (rawAcronymEntries.isNotEmpty() && normSelectionKey != null) {
+        applyMemoryAndContext(rawAcronymEntries, normSelectionKey, allowSelectionBoost = true)
+    } else {
+        rawAcronymEntries
+    }
 
+    val t9SelectionBoosts = if (normSelectionKey != null) memory.selectionPreferenceBoosts(normSelectionKey) else emptyMap()
+    val headExactSelBoost: Int = if (t9SelectionBoosts.isNotEmpty()) {
+        val topE = exactFullEntries.firstOrNull()
+        if (topE != null) {
+            selectionPreferenceTargetLocked(topE.text, topE.reading, topE.fwTag)?.let { t9SelectionBoosts[it] ?: 0 } ?: 0
+        } else {
+            0
+        }
+    } else {
+        0
+    }
     val bestExactScore: Int = exactFullEntries.firstOrNull()?.let { topE ->
         val substantialSyls = topE.reading.split(" ").count { it.length >= 2 }
         topE.score - segmentPenalty + 5_500 * max(0, substantialSyls - 1)
     } ?: (Int.MIN_VALUE / 4)
 
-    val bestPath = latticePaths.firstOrNull()
-    val bestPathScore = bestPath?.score ?: (Int.MIN_VALUE / 4)
-
-    val sentenceCandidates = ArrayList<Pair<Candidate, T9EvaluatedPath>>()
+    data class ScoredT9Sentence(
+        val cand: Candidate,
+        val path: T9EvaluatedPath,
+        val totalScore: Int,
+        val selBoost: Int
+    )
+    var sentenceCandidates = ArrayList<ScoredT9Sentence>()
     for (path in latticePaths) {
         if (path.parts.size < 2) continue
         val text = path.parts.joinToString("") { if (opts.script == ScriptOutput.SIMPLIFIED) it.simp else it.text }
@@ -822,6 +841,11 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
             text = trad
         )
         val hasFW = path.parts.any { NaviLexiconEngine.isGrammaticalFunctionTag(it.fwTag) || functionWordClusterTexts.contains(it.text) }
+        val sb = if (t9SelectionBoosts.isNotEmpty()) {
+            selectionPreferenceTargetLocked(trad, canonReading, null)?.let { t9SelectionBoosts[it] ?: 0 } ?: 0
+        } else {
+            0
+        }
         val cand = Candidate(
             text = text,
             traditionalText = trad,
@@ -832,14 +856,21 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
             kind = CandidateKind.Lexicon,
             isUserMemory = path.parts.size == 1 && path.parts[0].source == "user"
         )
-        sentenceCandidates.add(cand to path)
+        sentenceCandidates.add(ScoredT9Sentence(cand, path, path.score + sb, sb))
     }
+    if (sentenceCandidates.any { it.selBoost != 0 }) {
+        sentenceCandidates = ArrayList(sentenceCandidates.sortedByDescending { it.totalScore })
+    }
+    val bestPath = sentenceCandidates.firstOrNull()?.path ?: latticePaths.firstOrNull()
+    val bestPathScore = sentenceCandidates.firstOrNull()?.totalScore ?: bestPath?.score ?: (Int.MIN_VALUE / 4)
+    val topSentSelBoost = sentenceCandidates.firstOrNull()?.selBoost ?: 0
 
-    val pathBeatsExact = bestPath != null && bestPath.parts.size >= 2 && bestPathScore > bestExactScore + 400
     val keepsAllSingleSyllableMatches = uCount <= 5 || fullSpans.any { it.atoms.size == 1 }
+    val pathBeatsExact = (bestPath != null && bestPath.parts.size >= 2 && bestPathScore > bestExactScore + 400) ||
+        (topSentSelBoost >= 3_700 && headExactSelBoost == 0)
     if (pathBeatsExact) {
         for ((i, sc) in sentenceCandidates.withIndex()) {
-            add(sc.first, trigger = i == 0 || (i < 3 && sc.first.traditionalText.contains("不")))
+            add(sc.cand, trigger = i == 0 || (i < 3 && sc.cand.traditionalText.contains("不")))
         }
         val exactCap = if (keepsAllSingleSyllableMatches) exactFullEntries.size else 16
         for ((i, e) in exactFullEntries.take(exactCap).withIndex()) {
@@ -851,11 +882,11 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
             add(makeCandidate(e, fullRaw), trigger = i < 3)
         }
         for ((i, sc) in sentenceCandidates.withIndex()) {
-            add(sc.first, trigger = i < 2 && sc.first.traditionalText.startsWith("不"))
+            add(sc.cand, trigger = i < 2 && NaviLexiconEngine.canSentenceCandidateTriggerSuggestion(sc.cand.traditionalText))
         }
     } else {
         for ((i, sc) in sentenceCandidates.withIndex()) {
-            add(sc.first, trigger = i == 0 || (i < 3 && sc.first.traditionalText.contains("不")))
+            add(sc.cand, trigger = i == 0 || (i < 3 && NaviLexiconEngine.canSentenceCandidateTriggerSuggestion(sc.cand.traditionalText)))
         }
     }
 
@@ -937,12 +968,41 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
         }
     }
 
-    val resolvedPreedit = formatT9Preedit(
-        primaryCandidate = out.firstOrNull { it.matchedInput == fullRaw && !it.isEmoji },
-        bestPath = bestPath,
-        parsed = parsed,
-        t9Index = t9Index
-    )
+    if (parsed.isPureDigitsWithoutTone && uCount >= 4 && exactFullEntries.isEmpty()) {
+        val hasStrongMultiWu = bestPath?.parts?.any { it.reading.contains(' ') && it.score >= 6_500 } == true
+        val hasStrongAcronym = uCount in 2..5 && (acronymEntries.firstOrNull()?.score ?: 0) >= 8_000
+        val digitsStr = parsed.firstDigitChunk.joinToString("")
+        val engHits = lookupEnglishT9WordsLocked(digitsStr, 2)
+        val topEng = engHits.firstOrNull()
+        if (topEng != null) {
+            val engCand = Candidate(
+                text = topEng.display,
+                traditionalText = topEng.display,
+                reading = topEng.display,
+                matchedInput = fullRaw,
+                kind = CandidateKind.English
+            )
+            if (!hasStrongMultiWu && !hasStrongAcronym && (topEng.rank <= 4_500 || topEng.isCanonicalSpecial)) {
+                out.removeAll { it.text == engCand.text }
+                out.add(0, engCand)
+                seen.add(engCand.text)
+            } else {
+                add(engCand)
+            }
+        }
+    }
+
+    val topOut = out.firstOrNull { it.matchedInput == fullRaw && !it.isEmoji }
+    val resolvedPreedit = if (topOut?.kind == CandidateKind.English) {
+        topOut.text.lowercase()
+    } else {
+        formatT9Preedit(
+            primaryCandidate = topOut,
+            bestPath = bestPath,
+            parsed = parsed,
+            t9Index = t9Index
+        )
+    }
 
     return LookupResult(
         candidates = out.take(limit),
@@ -1904,6 +1964,66 @@ internal fun NaviLexiconEngine.matchesT9MemoryInput(
 
 // MARK: - Mandarin T9 Reverse Lookup
 
+internal fun NaviLexiconEngine.matchesMandarinT9MemoryInput(input: String, pinyin: String): Boolean {
+    val syls = pinyin.lowercase().split(" ").filter { it.isNotEmpty() }
+    if (syls.isEmpty()) return false
+    val parsed = T9ParsedInput(input, pinyinInputSyllabifier)
+    val uCount = parsed.units.size
+    if (uCount <= 0) return false
+
+    val m = syls.size
+    val dp = Array(m + 1) { BooleanArray(uCount + 1) }
+    dp[0][0] = true
+
+    for (sIdx in 0 until m) {
+        val pySyl = syls[sIdx]
+        for (uIdx in 0 until uCount) {
+            if (!dp[sIdx][uIdx]) continue
+            when (val kind = parsed.units[uIdx].kind) {
+                is T9InputUnit.Kind.Alpha -> {
+                    if (mandarinAtomMatches(T9SpanAtom.Alpha(kind.word), pySyl)) {
+                        dp[sIdx + 1][uIdx + 1] = true
+                    }
+                }
+                is T9InputUnit.Kind.Digit -> {
+                    val digits = StringBuilder(6)
+                    val maxEnd = min(uCount, uIdx + 6)
+                    for (endU in (uIdx + 1)..maxEnd) {
+                        val dKind = parsed.units[endU - 1].kind as? T9InputUnit.Kind.Digit ?: break
+                        digits.append(dKind.ch)
+                        val sub = digits.toString()
+                        if (mandarinAtomMatches(T9SpanAtom.T9Complete(sub), pySyl) ||
+                            ((endU == uCount || digits.length == 1) && mandarinAtomMatches(T9SpanAtom.T9Prefix(sub), pySyl))
+                        ) {
+                            dp[sIdx + 1][endU] = true
+                        }
+                        if (parsed.units[endU - 1].forcedAfter) break
+                    }
+                }
+            }
+        }
+    }
+    return dp[m][uCount]
+}
+
+private fun NaviLexiconEngine.matchingMandarinT9CoinedEntriesLocked(
+    atoms: List<T9SpanAtom>
+): List<NaviLexiconEngine.MandarinPart> {
+    val k = atoms.size
+    if (k !in 2..5) return emptyList()
+    refreshCoinedIndexIfNeededLocked()
+    val bucket = cachedMandarinCoinedByCount[k]
+    if (bucket.isNullOrEmpty()) return emptyList()
+    return bucket.filter { part ->
+        val syls = part.pinyin.split(" ").filter { it.isNotEmpty() }
+        if (syls.size != k) return@filter false
+        for (idx in 0 until k) {
+            if (!mandarinAtomMatches(atoms[idx], syls[idx])) return@filter false
+        }
+        true
+    }
+}
+
 internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, limit: Int): LookupResult {
     val parsed = T9ParsedInput(input, pinyinInputSyllabifier)
     val uCount = parsed.units.size
@@ -1935,13 +2055,27 @@ internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, lim
         traditionalText = part.text,
         reading = part.pinyin,
         matchedInput = matched,
-        kind = CandidateKind.Mandarin
+        kind = CandidateKind.Mandarin,
+        isUserMemory = part.isUserMemory
     )
+
+    val normMdSelectionKey: String? = run {
+        val cleaned = parsed.raw.filter { it in 'a'..'z' || it in '2'..'9' }.joinToString("")
+        if (cleaned.isEmpty()) null else if (parsed.hasAnyDigits) "mdt9:$cleaned" else "md:$cleaned"
+    }
+    val mdT9Boosts = if (normMdSelectionKey != null) memory.selectionPreferenceBoosts(normMdSelectionKey) else emptyMap()
 
     val fullSpans = spansByStart[0].filter { it.endUnit == uCount }
     val exactFullParts = ArrayList<NaviLexiconEngine.MandarinPart>()
     val exactSeen = HashSet<String>()
     for (sp in fullSpans) {
+        for (coined in matchingMandarinT9CoinedEntriesLocked(sp.atoms)) {
+            val sb = mdT9Boosts["text:${coined.text}"] ?: 0
+            val adjusted = coined.copy(score = coined.score - sp.penalty + sb)
+            if (exactSeen.add(adjusted.text)) {
+                exactFullParts.add(adjusted)
+            }
+        }
         val fetchCap = if (sp.atoms.size == 1) max(limit, 256) else 24
         val hits = t9MandarinWords(
             atoms = sp.atoms,
@@ -1949,22 +2083,36 @@ internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, lim
             limit = fetchCap
         )
         for (item in hits) {
-            val adjusted = if (sp.penalty != 0) item.copy(score = item.score - sp.penalty) else item
+            val sb = mdT9Boosts["text:${item.text}"] ?: 0
+            val adjusted = if (sp.penalty != 0 || sb != 0) item.copy(score = item.score - sp.penalty + sb) else item
             if (exactSeen.add(adjusted.text)) {
                 exactFullParts.add(adjusted)
             }
         }
     }
-    if (exactFullParts.size > 1 && fullSpans.size > 1) {
+    if (exactFullParts.size > 1 && (fullSpans.size > 1 || mdT9Boosts.isNotEmpty())) {
         exactFullParts.sortByDescending { it.score }
     }
 
-    val sentencePaths = evaluateMandarinT9Viterbi(uCount, spansByStart)
+    var sentencePaths = evaluateMandarinT9Viterbi(uCount, spansByStart)
+    if (mdT9Boosts.isNotEmpty()) {
+        sentencePaths = sentencePaths.map { path ->
+            val trad = path.parts.joinToString("") { it.text }
+            val sb = mdT9Boosts["text:$trad"] ?: 0
+            if (sb != 0) path.copy(score = path.score + sb) else path
+        }.sortedByDescending { it.score }
+    }
 
-    val acronymParts: List<NaviLexiconEngine.MandarinPart> = if (parsed.isPureDigitsWithoutTone && uCount in 2..5) {
+    var acronymParts: List<NaviLexiconEngine.MandarinPart> = if (parsed.isPureDigitsWithoutTone && uCount in 2..5) {
         t9MandarinAcronymWords(parsed.firstDigitChunk, 16)
     } else {
         emptyList()
+    }
+    if (mdT9Boosts.isNotEmpty() && acronymParts.isNotEmpty()) {
+        acronymParts = acronymParts.map { ac ->
+            val sb = mdT9Boosts["text:${ac.text}"] ?: 0
+            if (sb != 0) ac.copy(score = ac.score + sb) else ac
+        }.sortedByDescending { it.score }
     }
 
     val bestExactScore: Int = exactFullParts.firstOrNull()?.let { top ->
@@ -2004,6 +2152,30 @@ internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, lim
             val trad = path.parts.joinToString("") { it.text }
             val py = path.parts.joinToString(" ") { it.pinyin }
             add(Candidate(text = text, traditionalText = trad, reading = py, matchedInput = fullRaw, kind = CandidateKind.Mandarin), trigger = true)
+        }
+    }
+
+    if (parsed.isPureDigitsWithoutTone && uCount >= 4 && exactFullParts.isEmpty()) {
+        val hasStrongMultiMd = bestPath?.parts?.any { it.pinyin.contains(' ') && it.score >= 6_500 } == true
+        val hasStrongAcronym = uCount in 2..5 && (acronymParts.firstOrNull()?.score ?: 0) >= 8_000
+        val digitsStr = parsed.firstDigitChunk.joinToString("")
+        val engHits = lookupEnglishT9WordsLocked(digitsStr, 2)
+        val topEng = engHits.firstOrNull()
+        if (topEng != null) {
+            val engCand = Candidate(
+                text = topEng.display,
+                traditionalText = topEng.display,
+                reading = topEng.display,
+                matchedInput = fullRaw,
+                kind = CandidateKind.English
+            )
+            if (!hasStrongMultiMd && !hasStrongAcronym && (topEng.rank <= 4_500 || topEng.isCanonicalSpecial)) {
+                out.removeAll { it.text == engCand.text }
+                out.add(0, engCand)
+                seen.add(engCand.text)
+            } else {
+                add(engCand)
+            }
         }
     }
 
@@ -2061,14 +2233,21 @@ internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, lim
         }
     }
 
-    val resolvedPreedit = formatMandarinT9Preedit(
-        primaryCandidate = out.firstOrNull { it.matchedInput == fullRaw && !it.isEmoji },
-        parsed = parsed,
-        mdIndex = mdIndex
-    )
+    val topPrimary = out.firstOrNull { it.matchedInput == fullRaw && !it.isEmoji }
+    val resolvedPreedit = if (topPrimary?.kind == CandidateKind.English) {
+        topPrimary.text.lowercase()
+    } else {
+        formatMandarinT9Preedit(
+            primaryCandidate = topPrimary,
+            parsed = parsed,
+            mdIndex = mdIndex
+        )
+    }
 
+    val finalCandidates = out.take(limit).toMutableList()
+    annotateMandarinCandidateWuReadingsLocked(finalCandidates)
     return LookupResult(
-        candidates = out.take(limit),
+        candidates = finalCandidates,
         preedit = resolvedPreedit,
         syllableOptions = syllableOptions
     )
@@ -2289,17 +2468,18 @@ private fun NaviLexiconEngine.t9MandarinWords(
         }
         if (matchingSyls.isEmpty()) return emptyList()
 
-        if (hasT9Md && state != null) {
+        if (hasT9Md) {
+            val nonNullState = state!!
             val digitBuckets = matchingSyls.mapTo(HashSet()) { Wugniu.toT9Digits(it) }
                 .filter { it.isNotEmpty() }
                 .sorted()
             for (dbk in digitBuckets) {
                 val packed = Wugniu.packT9Key(dbk)
-                state.db.query(
+                nonNullState.db.query(
                     "SELECT text, py, score, dom_id FROM t9_mandarin WHERE k_py = ? AND dom_id IS NULL ORDER BY score DESC LIMIT 192",
                     listOf(SQLiteDatabase.Value.Int64Val(packed))
                 ) { row ->
-                    val (part, scnt) = decodeMandarinT9Row(row, state) ?: return@query
+                    val (part, scnt) = decodeMandarinT9Row(row, nonNullState) ?: return@query
                     if (scnt != 1 || !matchingSyls.contains(part.pinyin)) return@query
                     val cur = byText[part.text]
                     if (cur == null || part.score > cur.score) byText[part.text] = part
@@ -2341,7 +2521,8 @@ private fun NaviLexiconEngine.t9MandarinWords(
     }
     val isLastPrefix = atoms[k - 1] is T9SpanAtom.T9Prefix
 
-    if (hasT9Md && state != null) {
+    if (hasT9Md) {
+        val s = state!!
         var leading = listOf("")
         val loopEnd = if (isLastPrefix) k - 1 else k
         for (pos in 0 until loopEnd) {
@@ -2353,7 +2534,7 @@ private fun NaviLexiconEngine.t9MandarinWords(
         }
 
         val checkAndInsert: (SQLiteDatabase.Row) -> Unit = check@{ row ->
-            val (part, scnt) = decodeMandarinT9Row(row, state) ?: return@check
+            val (part, scnt) = decodeMandarinT9Row(row, s) ?: return@check
             if (scnt != k) return@check
             val syls = part.pinyin.split(" ").filter { it.isNotEmpty() }
             if (syls.size != k) return@check
