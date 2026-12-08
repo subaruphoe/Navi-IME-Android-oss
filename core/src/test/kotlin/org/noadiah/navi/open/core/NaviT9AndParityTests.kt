@@ -198,8 +198,8 @@ class NaviT9AndParityTests {
 
     @Test
     fun compactSquareBottomKeysDvorakCommaSonorantDevoicingAndOssBoundaries() {
-        // 開源版僅保留 SYSTEM 與 TANAKH 兩款皮膚，且剪貼簿鉚牢無數量限制
-        assertEquals(listOf(KeyboardSkinID.SYSTEM, KeyboardSkinID.TANAKH), KeyboardSkinID.entries)
+        // 開源版免費保留 SYSTEM、TANAKH 與 HANUKKAH 三款皮膚，且剪貼簿鉚牢無數量限制
+        assertEquals(listOf(KeyboardSkinID.SYSTEM, KeyboardSkinID.TANAKH, KeyboardSkinID.HANUKKAH), KeyboardSkinID.entries)
         val clip = ClipboardHistoryStore(store = InMemoryKeyValueStore())
         for (i in 1..5) {
             assertEquals(ClipboardHistoryStore.PinResult.Pinned, clip.pin("常用釘選 $i"))

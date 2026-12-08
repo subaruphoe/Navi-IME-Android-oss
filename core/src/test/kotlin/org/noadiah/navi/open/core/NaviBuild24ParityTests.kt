@@ -301,12 +301,19 @@ class NaviBuild24ParityTests {
         val cRows = PhoneticReferenceRows.make(consonants, RomanizationScheme.WUGNIU, columns = 6)
         assertTrue(cRows.all { row -> row.sumOf { it.span } <= 6 })
 
-        // 皮膚切換檢查（開源版內建 SYSTEM 與 TANAKH 兩款皮膚）
+        // 皮膚切換與引導模式檢查（開源版免費內建 SYSTEM、TANAKH 與 HANUKKAH 三款純向量皮膚）
         val kv = InMemoryKeyValueStore()
-        assertEquals(listOf(KeyboardSkinID.SYSTEM, KeyboardSkinID.TANAKH), KeyboardSkinID.entries)
+        assertEquals(listOf(KeyboardSkinID.SYSTEM, KeyboardSkinID.TANAKH, KeyboardSkinID.HANUKKAH), KeyboardSkinID.entries)
+        OnboardingTypingMode.apply(OnboardingTypingMode.MANDARIN_HAIPAI, store = kv, preserveExistingWuScheme = false)
+        assertTrue(kv.getBoolean(NaviSettingsKey.mandarinMode, false))
+        assertEquals(RomanizationScheme.QIAN_NAIRONG.rawValue, kv.getString(NaviSettingsKey.scheme))
+        OnboardingTypingMode.apply(OnboardingTypingMode.WU_PINYIN, store = kv, preserveExistingWuScheme = false)
+        assertFalse(kv.getBoolean(NaviSettingsKey.mandarinMode, true))
         assertEquals(KeyboardSkinID.SYSTEM, KeyboardSkinPreferences.activeSkin(kv))
         KeyboardSkinPreferences.selectSkin(KeyboardSkinID.TANAKH, kv)
         assertEquals(KeyboardSkinID.TANAKH, KeyboardSkinPreferences.activeSkin(kv))
+        KeyboardSkinPreferences.selectSkin(KeyboardSkinID.HANUKKAH, kv)
+        assertEquals(KeyboardSkinID.HANUKKAH, KeyboardSkinPreferences.activeSkin(kv))
 
         // 平板佈局形態與 Flick-Down 驗證
         assertEquals(KeyboardLayoutClass.COMPACT, NaviKeyboardDimensions.resolveLayoutClass(isTablet = false, containerWidthDp = 840.0))

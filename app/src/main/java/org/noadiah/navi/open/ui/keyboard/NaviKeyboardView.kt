@@ -1,13 +1,18 @@
 package org.noadiah.navi.open.ui.keyboard
 
 import android.content.res.Resources
+import android.os.Build
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.mandatorySystemGestures
@@ -62,7 +68,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
@@ -78,8 +92,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.noadiah.navi.open.core.KeyboardSkinID
 import org.noadiah.navi.open.core.ToolbarPanel
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * 鍵盤根視圖。`InputMethodService`、設定頁皮膚展廳即時預覽與試打頁共用。
@@ -92,7 +111,12 @@ fun NaviKeyboardView(
     appliesNavigationBarsPadding: Boolean = true
 ) {
     val config = LocalConfiguration.current
+    val context = LocalContext.current
     val isTabletDevice = config.smallestScreenWidthDp >= 600
+
+    LaunchedEffect(model, context) {
+        model.attachVoiceContext(context)
+    }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val containerWidthDp = maxWidth.value.toDouble()
@@ -144,11 +168,19 @@ fun NaviKeyboardView(
                         )
                     }
 
+                    var rootBoundsInRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(theme.keyboardBackground)
+                            .onGloballyPositioned { rootBoundsInRoot = it.boundsInRoot() }
                     ) {
+                        if (theme.skin == KeyboardSkinID.HANUKKAH) {
+                            HanukkahSacredGeometryBackdrop(
+                                theme = theme,
+                                modifier = Modifier.matchParentSize()
+                            )
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -185,28 +217,70 @@ fun NaviKeyboardView(
                                     animationSpec = tween(220),
                                     label = "keysAreaFade"
                                 )
+                                val voiceBlurRadius by animateDpAsState(
+                                    targetValue = if (model.isVoiceBigBangActive) 2.dp else 0.dp,
+                                    animationSpec = tween(200),
+                                    label = "voiceKeysBlur"
+                                )
+                                val blurModifier = if (voiceBlurRadius > 0.dp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    Modifier.blur(voiceBlurRadius)
+                                } else {
+                                    Modifier
+                                }
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .zIndex(if (model.t9FlickPopup != null) 3f else 1f)
                                 ) {
-                                    if (model.activePanel == ToolbarPanel.CLIPBOARD && !panelExpanded) {
-                                        ClipboardPanelView(model = model)
-                                    } else {
-                                        KeyboardKeysView(
-                                            model = model,
-                                            modifier = Modifier.alpha(keysAlpha),
-                                            appliesSystemGestureExclusion = appliesNavigationBarsPadding && !panelExpanded
-                                        )
+                                    Box(modifier = Modifier.fillMaxWidth().then(blurModifier)) {
+                                        if (model.activePanel == ToolbarPanel.CLIPBOARD && !panelExpanded) {
+                                            ClipboardPanelView(model = model)
+                                        } else {
+                                            KeyboardKeysView(
+                                                model = model,
+                                                modifier = Modifier.alpha(keysAlpha),
+                                                appliesSystemGestureExclusion = appliesNavigationBarsPadding && !panelExpanded
+                                            )
+                                        }
+
+                                        CandidatePanelOverlay(model = model)
                                     }
 
-                                    CandidatePanelOverlay(model = model)
+                                    val voiceState = model.voiceBigBangState
+                                    if (voiceState != null && voiceState.isVisible) {
+                                        VoiceBigBangFrostOverlay(
+                                            state = voiceState,
+                                            meter = model.voiceAudioMeter,
+                                            appScript = model.appScript,
+                                            theme = theme,
+                                            onOpenSettings = { model.openVoiceSettingsFromOverlay() },
+                                            modifier = Modifier
+                                                .matchParentSize()
+                                                .zIndex(8f)
+                                        )
+                                    }
                                 }
                             }
                         }
 
                         VariantMenuOverlay(model = model, theme = theme)
                         CandidateDeleteMenuOverlay(model = model, theme = theme)
+                        val mirrorSession = model.voiceMirrorSession
+                        if (mirrorSession?.activePopoverSegmentId != null && rootBoundsInRoot.width > 0f) {
+                            VoiceMirrorAlternativePopover(
+                                session = mirrorSession,
+                                theme = theme,
+                                appScript = model.appScript,
+                                rootBoundsInRoot = rootBoundsInRoot,
+                                onSelectAlternative = { segId, replacement ->
+                                    model.applyVoiceMirrorAlternative(segId, replacement)
+                                },
+                                onDismiss = { model.dismissVoiceMirrorPopover() },
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .zIndex(25f)
+                            )
+                        }
                     }
                 }
             }
@@ -514,4 +588,145 @@ private fun resolveSystemImeBarFrameHeightDp(resources: Resources): Dp {
             48.dp
         }
     }.getOrDefault(48.dp)
+}
+
+/**
+ * 光明節底板暗紋：三點柔光極光＋克制的 Na Nach 同心幾何波紋光環＋中央極簡九燈燭台（Hanukkiah）與 9 點燭火微光＋左右對稱細線大衛六芒星。
+ */
+@Composable
+private fun HanukkahSacredGeometryBackdrop(
+    theme: NaviKeyboardTheme,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 40f || h <= 40f) return@Canvas
+
+        // 0. 三點低飽和柔光極光
+        val aurora = theme.boardAuroraColors
+        if (aurora.size >= 3) {
+            val centers = listOf(
+                Offset(w * 0.22f, h * 0.25f),
+                Offset(w * 0.78f, h * 0.35f),
+                Offset(w * 0.50f, h * 0.78f)
+            )
+            val radius = maxOf(w, h) * 0.52f
+            for (idx in 0..2) {
+                val c = centers[idx]
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(aurora[idx], Color.Transparent),
+                        center = c,
+                        radius = radius
+                    ),
+                    radius = radius,
+                    center = c
+                )
+            }
+        }
+
+        val cx = w * 0.5f
+        val cy = h * 0.52f
+        val isDark = theme.isDark
+        val lineColor = if (isDark) Color(0xFF75B8FF) else Color(0xFF2457BD)
+        val goldColor = if (isDark) Color(0xFFFACC57) else Color(0xFFC79429)
+
+        // 1. Na Nach 同心幾何波紋光環（4 圈，第 3 圈虛線）
+        val maxRingR = min(w * 0.44f, h * 0.58f)
+        val dashEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()), 0f)
+        for (idx in 1..4) {
+            val r = maxRingR * (idx / 4.0f)
+            val alpha = (if (isDark) 0.11f else 0.08f) * (1.15f - idx * 0.18f)
+            drawCircle(
+                color = lineColor.copy(alpha = alpha),
+                radius = r,
+                center = Offset(cx, cy),
+                style = Stroke(
+                    width = 0.8.dp.toPx(),
+                    pathEffect = if (idx == 3) dashEffect else null
+                )
+            )
+        }
+
+        // 2. 中央極簡九燈燭台（Hanukkiah）線條剪影＋9 點燭火微光
+        val menorahWidth = min(w * 0.42f, 160.dp.toPx())
+        val menorahTopY = cy - h * 0.24f
+        val menorahBaseY = cy + h * 0.26f
+        val stemBottomY = menorahBaseY - 6.dp.toPx()
+        val branchCenterY = cy - h * 0.02f
+
+        val menorah = Path().apply {
+            moveTo(cx, menorahTopY - 8.dp.toPx())
+            lineTo(cx, stemBottomY)
+            moveTo(cx - menorahWidth * 0.16f, menorahBaseY)
+            lineTo(cx + menorahWidth * 0.16f, menorahBaseY)
+            moveTo(cx - menorahWidth * 0.10f, stemBottomY)
+            lineTo(cx + menorahWidth * 0.10f, stemBottomY)
+
+            val halfSpan = menorahWidth * 0.5f
+            for (arm in 1..4) {
+                val armR = halfSpan * (arm / 4.0f)
+                moveTo(cx - armR, menorahTopY)
+                lineTo(cx - armR, branchCenterY)
+                arcTo(
+                    rect = Rect(
+                        left = cx - armR,
+                        top = branchCenterY - armR,
+                        right = cx + armR,
+                        bottom = branchCenterY + armR
+                    ),
+                    startAngleDegrees = 180f,
+                    sweepAngleDegrees = -180f,
+                    forceMoveTo = false
+                )
+                lineTo(cx + armR, menorahTopY)
+            }
+        }
+        drawPath(
+            path = menorah,
+            color = goldColor.copy(alpha = if (isDark) 0.15f else 0.11f),
+            style = Stroke(width = 1.15.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+
+        // 9 點燭火淚滴微光（4 + Shamash + 4）
+        val halfSpan = menorahWidth * 0.5f
+        for (i in -4..4) {
+            val fx = cx + halfSpan * (i / 4.0f)
+            val fy = if (i == 0) menorahTopY - 14.dp.toPx() else menorahTopY - 6.dp.toPx()
+            val fr = (if (i == 0) 3.2f else 2.3f).dp.toPx()
+            val flame = Path().apply {
+                moveTo(fx, fy - fr * 1.5f)
+                quadraticTo(fx + fr * 1.2f, fy + fr * 0.1f, fx, fy + fr)
+                quadraticTo(fx - fr * 1.2f, fy + fr * 0.1f, fx, fy - fr * 1.5f)
+                close()
+            }
+            drawPath(
+                path = flame,
+                color = goldColor.copy(alpha = if (isDark) 0.26f else 0.18f)
+            )
+        }
+
+        // 3. 左右對稱細線大衛六芒星（Magen David）暗紋
+        val sideStarR = min(w * 0.065f, 22.dp.toPx())
+        for (sign in listOf(-1f, 1f)) {
+            val sx = cx + sign * min(w * 0.36f, 145.dp.toPx())
+            val star = Path().apply {
+                for (startAngle in listOf(-PI / 2.0, PI / 2.0)) {
+                    for (idx in 0..2) {
+                        val angle = startAngle + idx * (2.0 * PI / 3.0)
+                        val px = sx + sideStarR * cos(angle).toFloat()
+                        val py = cy + sideStarR * sin(angle).toFloat()
+                        if (idx == 0) moveTo(px, py) else lineTo(px, py)
+                    }
+                    close()
+                }
+            }
+            drawPath(
+                path = star,
+                color = lineColor.copy(alpha = if (isDark) 0.12f else 0.09f),
+                style = Stroke(width = 0.9.dp.toPx(), join = StrokeJoin.Round)
+            )
+        }
+    }
 }

@@ -160,6 +160,7 @@ import kotlinx.coroutines.withContext
 private enum class SettingsSubPage(val depth: Int) {
     MAIN(0),
     TYPING_METHOD(1),
+    VOICE_INPUT(1),
     ACCENT(1),
     SKINS(1),
     ORTHOGRAPHY(1),
@@ -178,11 +179,18 @@ fun SettingsView(
     script: ScriptOutput,
     outputScript: ScriptOutput = script,
     settingsRevision: Int = 0,
+    openVoiceSettingsTrigger: Int = 0,
     onScriptChange: (ScriptOutput) -> Unit,
     onRestartOnboarding: () -> Unit = {},
     onSettingsChanged: () -> Unit = {}
 ) {
     var page by remember { mutableStateOf(SettingsSubPage.MAIN) }
+
+    LaunchedEffect(openVoiceSettingsTrigger) {
+        if (openVoiceSettingsTrigger > 0) {
+            page = SettingsSubPage.VOICE_INPUT
+        }
+    }
 
     BackHandler(enabled = page != SettingsSubPage.MAIN) {
         page = when (page) {
@@ -230,6 +238,11 @@ fun SettingsView(
                 onSettingsChanged = onSettingsChanged
             )
             SettingsSubPage.TYPING_METHOD -> TypingMethodSettingsPage(
+                script = script,
+                onBack = { page = SettingsSubPage.MAIN },
+                onSettingsChanged = onSettingsChanged
+            )
+            SettingsSubPage.VOICE_INPUT -> VoiceInputSettingsScreen(
                 script = script,
                 onBack = { page = SettingsSubPage.MAIN },
                 onSettingsChanged = onSettingsChanged
@@ -586,6 +599,13 @@ private fun MainSettingsPage(
                             onSettingsChanged()
                         }
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                    VoiceInputSummaryRow(
+                        script = script,
+                        settingsRevision = combinedTick,
+                        onClick = { onNavigate(SettingsSubPage.VOICE_INPUT) }
+                    )
                 }
 
                 // 3. 樣式
@@ -597,33 +617,9 @@ private fun MainSettingsPage(
                     )
                 }
 
-                // 4. 普通話（附 beta 標記、上海話讀音標註開關與雙圖示用法註腳）
+                // 4. 普通話（上海話讀音標註開關與雙圖示用法註腳）
                 SettingsSection(
-                    headerContent = {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = t("普通話"),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "beta",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .background(
-                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                        shape = CircleShape
-                                    )
-                                    .padding(horizontal = 6.dp, vertical = 1.dp)
-                            )
-                        }
-                    },
+                    header = t("普通話"),
                     footerContent = {
                         val footerColor = MaterialTheme.colorScheme.onSurfaceVariant
                         val annotatedFooter = buildAnnotatedString {
@@ -640,13 +636,16 @@ private fun MainSettingsPage(
                         val inlineMap = mapOf(
                             "modeIcon" to InlineTextContent(
                                 Placeholder(
-                                    width = 14.sp,
+                                    width = 18.sp,
                                     height = 14.sp,
                                     placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
                                 )
                             ) {
                                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    MandarinModeSwitchSymbol(tint = footerColor, modifier = Modifier.size(13.5.dp))
+                                    MandarinModeSwitchSymbol(
+                                        tint = footerColor,
+                                        modifier = Modifier.size(width = 17.dp, height = 12.5.dp)
+                                    )
                                 }
                             },
                             "dictIcon" to InlineTextContent(
@@ -2918,7 +2917,7 @@ private fun AboutInfoPage(
 // =========================================================================
 
 @Composable
-private fun SettingsSection(
+internal fun SettingsSection(
     header: String? = null,
     footer: String? = null,
     headerContent: (@Composable () -> Unit)? = null,
@@ -2959,7 +2958,7 @@ private fun SettingsSection(
 }
 
 @Composable
-private fun SettingsSwitchRow(
+internal fun SettingsSwitchRow(
     title: String,
     checked: Boolean,
     enabled: Boolean = true,
@@ -3026,7 +3025,7 @@ private fun SettingsSubtitleSwitchRow(
 }
 
 @Composable
-private fun SettingsNavRow(
+internal fun SettingsNavRow(
     title: String,
     value: String,
     onClick: () -> Unit

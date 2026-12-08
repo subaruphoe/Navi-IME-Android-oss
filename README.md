@@ -4,7 +4,7 @@
 
 **Navi 輸入法（Android 開源版）** 是一款為上海話／吳語打造的原生 Android 輸入法（支援 26 鍵 `QWERTY` / `Dvorak` 與原生九鍵 `T9`，涵蓋吳語學堂拼音、吳語協會式、錢乃榮拼音，以及獨立普通話「海派雙軌」模式與衝突安全英語識別）。
 
-本開源倉庫完整公開了 Navi 輸入法的**核心工程架構、低延遲原生觸控手感與滑指修正、26 鍵與獨立九鍵（T9）雙引擎架構、普通話「海派雙軌」輸入模式、衝突安全輕量英語識別、內建分類 Emoji 面板、Material You 動態取色與參數化原生皮膚渲染、從多源上游語料建置 SQLite v4 主詞庫與九鍵精簡詞庫到 Viterbi 整句組詞的完整管線**，可直接編譯安裝至模擬器或真機使用。
+本開源倉庫完整公開了 Navi 輸入法的**核心工程架構、低延遲原生觸控手感與滑指修正、26 鍵與獨立九鍵（T9）雙引擎架構、普通話「海派雙軌」輸入模式、33,901 詞現代英語識別與 `ABC` 補全、純本地離線 `Qwen3-ASR-0.6B` 增強語音輸入與吳語音系二階段重排（`ASRConfusionRescorer`）、內建分類 Emoji 面板、Material You 動態取色與三款純向量參數化皮膚渲染、從多源上游語料建置 SQLite v4 主詞庫與九鍵 v2 詞庫到 Viterbi 整句組詞的完整管線**，可直接編譯安裝至模擬器或真機使用。
 
 - 官方網站：https://navi.noadiah.com
 - 線上詞庫：https://kasan.noadiah.com
@@ -20,15 +20,18 @@
    - 雙指重疊高速連打按觸點時間戳嚴格排序並合併為單次 `beginBatchEdit` / `endBatchEdit` 組字與單次查詞；單指按住支援滑指修正（Slide-to-Key）與滑出取消。
    - 正常按壓（`>= 18ms`）抬手 `0ms` 清脆回彈；支援兩層動態鄰鍵容錯（Layer 1 音節前綴交界動態吸附 + Layer 2 預算受控音節格鄰鍵／換位糾錯，支援 QWERTY 與 Dvorak）。
 2. **Material Design 3 / Material You 與純向量皮膚架構（`NaviKeyboardTheme`）**
-   - 內建「系統原生（Android 12+ Material You 動態取色）」與「塔納赫（羊皮紙搭朱砂印泥）」兩款純向量參數化皮膚，零點陣圖資源開銷。
+   - 內建「系統原生（Android 12+ Material You 動態取色）」「塔納赫（羊皮紙搭朱砂印泥）」與「光明節（聖殿藍釉搭九燈燭火微光）」三款純向量參數化皮膚，零點陣圖資源開銷。
    - 自適應手機緊湊 10 鍵與平板／摺疊大屏 `11.5` 單位原生 11 鍵全寬佈局（含向下輕掃 Flick-Down 快捷輸入數字與符號）。
    - 內建輕量化子集字型回退（遍黑體 `Plangothic` 子集），確保罕用吳語正字與 CJK Extension B–I 擴展漢字（如 `𡍲`、`𠲎`、`𣿂`、`𤸬`）在各廠牌 Android 系統零豆腐塊顯示。
-3. **從多源語料到 `navi.sqlite`（Schema v4）＋ `navi_t9.sqlite`（Schema v2）再到即時組字的完整鏈路**
+3. **純本地離線「增強語音輸入」與非對稱吳語重排（`VoiceModelManager` + `ASRConfusionRescorer`）**
+   - 採用 `AudioRecord` (`VOICE_RECOGNITION`, 16 kHz) 搭惰性 1×1 離屏 `WebView`（`WebGPU/WASM` ＋ `.part` HTTP Range 斷點續傳）於本地運行 `Qwen3-ASR-0.6B`（`Apache-2.0`）。
+   - 支援鍵盤大面積指腹長按觸發、`ASRConfusionRescorer` 二階段音系混淆重排搭頂欄藍線 Mirror 就地改字；開源版僅提供完全離線本地模型，不含任何雲端金鑰／商業 API 請求。
+4. **從多源語料到 `navi.sqlite`（Schema v4）＋ `navi_t9.sqlite`（Schema v2）再到即時組字的完整鏈路**
    - `Tools/lexicon/build_navi.py` 與 `build_navi_t9.py` 將上游吳語詞表、老派單字表、異寫正字法規則、支援專業領域過濾的普通話混打／反查詞表與 OpenCC 繁簡轉換編譯為雙 SQLite 詞庫。
    - `:core` 純 Kotlin/JVM 模組無 Android UI 依賴，可直接於桌面 JVM 執行完整單元測試與 `NaviCli` 終端機試打。
    - 引擎支援新派／中派／自訂 15 項口音合流、分尖團、三套正字法預設（「通用吳語」「上海話大詞典」「傳教士」）動態連動、聲調鍵（`´`）陰平過濾、自組詞記憶（LFU-Aging 水位線淘汰與退格反悔回滾），以及 Android 12+ 零系統提示橫幅（Zero-Toast）被動剪貼簿監聽。
 
-> **關於開源版範圍**：本開源版不包含商業版中的地道滬語推薦欄算法、多維語義／神經網絡向量與 Emoji 推薦算法，亦移除所有內購與付費權限判斷邏輯，開箱即可直接完整編譯。
+> **關於開源版範圍**：本開源版不包含商業版中的雲端語音極速識別、地道滬語推薦欄算法、多維語義／神經網絡向量與 Emoji 推薦算法，亦移除所有內購與付費權限判斷邏輯，開箱即可直接完整編譯。
 
 ---
 
@@ -112,5 +115,8 @@ Navi 輸入法的音系轉換、上海話詞庫、詞頻校準、普通話混打
 10. **Plangothic（遍黑體）**
     - 倉庫：https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic-Project
     - 授權：`SIL Open Font License 1.1`（提供 CJK 擴展漢字子集字型回退）
+11. **Qwen3-ASR-0.6B & Transformers.js / ONNX Runtime Web**
+    - 模型：https://huggingface.co/onnx-community/Qwen3-ASR-0.6B-ONNX
+    - 授權：`Apache-2.0`（本地離線語音識別推理）
 
 完整法律聲明與第三方授權條款全文請參閱 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

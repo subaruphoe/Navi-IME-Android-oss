@@ -144,9 +144,39 @@ fun TopBar(
             .padding(horizontal = theme.horizontalPadding),
         contentAlignment = Alignment.CenterStart
     ) {
+        val activeVoice = model.voiceBigBangState
+        val activeMirror = model.voiceMirrorSession
         when {
+            activeVoice != null && activeVoice.showsTopStatusCapsule -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    VoiceIntelligenceSweepCapsule(
+                        state = activeVoice,
+                        meter = model.voiceAudioMeter,
+                        theme = theme,
+                        onClickSettings = { model.openVoiceSettingsFromOverlay() }
+                    )
+                }
+            }
+            activeMirror != null && !model.isComposing && model.activePanel == null -> {
+                VoiceMirrorTopBarContent(
+                    session = activeMirror,
+                    theme = theme,
+                    appScript = model.appScript,
+                    onSegmentClick = { segId, rect -> model.toggleVoiceMirrorPopover(segId, rect) },
+                    onDismiss = { model.dismissVoiceMirrorSession() }
+                )
+            }
             model.showsKaomoji -> PredictionTopBarContent(model = model, theme = theme)
-            model.englishMode -> ToolbarTopBarContent(model = model, theme = theme)
+            model.englishMode -> if (model.candidates.isNotEmpty() && model.activePanel == null) {
+                PredictionTopBarContent(model = model, theme = theme)
+            } else {
+                ToolbarTopBarContent(model = model, theme = theme)
+            }
             model.isComposing -> ComposingTopBarContent(model = model, theme = theme)
             model.candidates.isNotEmpty() && (model.activePanel == null || (model.activePanel == ToolbarPanel.DICTIONARY && model.isMandarinMode)) ->
                 PredictionTopBarContent(model = model, theme = theme)
@@ -308,11 +338,14 @@ private fun ToolbarTopBarContent(
         )
         ToolbarIcon(
             customIcon = { tint ->
-                MandarinModeSwitchSymbol(tint = tint, modifier = Modifier.size(18.5.dp))
+                MandarinModeSwitchSymbol(
+                    tint = tint,
+                    semibold = model.isMandarinMode,
+                    modifier = Modifier.size(width = 25.dp, height = 18.4.dp)
+                )
             },
             label = NaviI18n.text("普通話切換", model.uiScript),
             isActive = model.isMandarinMode,
-            badgeText = "beta",
             theme = theme,
             onClick = { model.toggleMandarinMode() }
         )
@@ -901,69 +934,21 @@ fun CandidateExpandButton(
 }
 
 /**
- * 雙層重疊交集虛線方框圖示（對齊 iOS `square.on.square.intersection.dashed`），供鍵盤工具列與設定頁說明共用。
+ * 左上「吳」線框氣泡＋右下「普」實心鏤空氣泡交疊向量圖示（對齊 iOS `custom.translate.wu.mandarin`），供鍵盤工具列、設定頁與引導頁共用。
  */
 @Composable
 fun MandarinModeSwitchSymbol(
     tint: Color,
-    modifier: Modifier = Modifier.size(18.dp)
+    semibold: Boolean = false,
+    modifier: Modifier = Modifier.size(width = 25.dp, height = 18.4.dp)
 ) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val strokePx = w * 0.088f
-        val cornerPx = w * 0.145f
-        val backOrigin = Offset(w * 0.08f, h * 0.08f)
-        val backSize = Size(w * 0.56f, h * 0.56f)
-        val frontOrigin = Offset(w * 0.36f, h * 0.36f)
-        val frontSize = Size(w * 0.56f, h * 0.56f)
-
-        // 左上方塊（僅繪製不落入右下方塊內部的上／左外框）
-        drawRoundRect(
-            color = tint,
-            topLeft = backOrigin,
-            size = backSize,
-            cornerRadius = CornerRadius(cornerPx, cornerPx),
-            style = Stroke(width = strokePx)
-        )
-        // 右下方塊完整外框
-        drawRoundRect(
-            color = tint,
-            topLeft = frontOrigin,
-            size = frontSize,
-            cornerRadius = CornerRadius(cornerPx, cornerPx),
-            style = Stroke(width = strokePx)
-        )
-        // 中間交集區斜向虛線紋理
-        val dash = PathEffect.dashPathEffect(floatArrayOf(w * 0.075f, w * 0.065f), 0f)
-        val ix1 = frontOrigin.x + strokePx * 0.8f
-        val iy1 = frontOrigin.y + strokePx * 0.8f
-        val ix2 = backOrigin.x + backSize.width - strokePx * 0.8f
-        val iy2 = backOrigin.y + backSize.height - strokePx * 0.8f
-        if (ix2 > ix1 && iy2 > iy1) {
-            drawLine(
-                color = tint.copy(alpha = 0.82f),
-                start = Offset(ix1, (iy1 + iy2) * 0.5f),
-                end = Offset((ix1 + ix2) * 0.5f, iy1),
-                strokeWidth = strokePx * 0.78f,
-                pathEffect = dash
-            )
-            drawLine(
-                color = tint.copy(alpha = 0.82f),
-                start = Offset(ix1, iy2),
-                end = Offset(ix2, iy1),
-                strokeWidth = strokePx * 0.78f,
-                pathEffect = dash
-            )
-            drawLine(
-                color = tint.copy(alpha = 0.82f),
-                start = Offset((ix1 + ix2) * 0.5f, iy2),
-                end = Offset(ix2, (iy1 + iy2) * 0.5f),
-                strokeWidth = strokePx * 0.78f,
-                pathEffect = dash
-            )
-        }
-    }
+    val resId = if (semibold) R.drawable.ic_translate_wu_mandarin_semibold else R.drawable.ic_translate_wu_mandarin
+    Icon(
+        painter = androidx.compose.ui.res.painterResource(id = resId),
+        contentDescription = null,
+        tint = tint,
+        modifier = modifier
+    )
 }
 
 @Composable

@@ -45,8 +45,14 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val fromSettingsExtra = intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false)
+        val fromVoiceExtra = intent.getBooleanExtra(EXTRA_OPEN_VOICE_SETTINGS, false)
         val uri = intent.data
         when {
+            fromVoiceExtra -> {
+                deepLinkHost = "voice"
+                deepLinkQuery = null
+                deepLinkTrigger += 1
+            }
             uri?.scheme == "navi" -> {
                 deepLinkHost = uri.host ?: "settings"
                 deepLinkQuery = uri.getQueryParameter("q")
@@ -62,5 +68,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_SETTINGS = "org.noadiah.navi.open.EXTRA_OPEN_SETTINGS"
+        const val EXTRA_OPEN_VOICE_SETTINGS = "org.noadiah.navi.open.EXTRA_OPEN_VOICE_SETTINGS"
     }
 }

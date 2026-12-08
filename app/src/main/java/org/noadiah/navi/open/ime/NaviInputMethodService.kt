@@ -8,10 +8,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.toArgb
@@ -45,6 +47,11 @@ import org.noadiah.navi.open.ui.keyboard.LocalNaviKeyboardTheme
 import org.noadiah.navi.open.ui.keyboard.NaviKeyboardView
 import org.noadiah.navi.open.ui.keyboard.fromImeOptions
 import org.noadiah.navi.open.ui.keyboard.resolveNaviKeyboardTheme
+import org.noadiah.navi.open.core.VoiceDebugLogger
+import org.noadiah.navi.open.voice.VoiceTouchAreaEvaluator
+import org.noadiah.navi.open.voice.VoiceTriggerMode
+import kotlin.math.hypot
+import kotlin.math.max
 
 /**
  * Navi 滬語輸入法系統服務（遵循 Android `InputMethodService` 生命週期與記憶體規範）：
@@ -112,11 +119,15 @@ class NaviInputMethodService :
             session = session,
             showsNextKeyboardKey = false
         ).apply {
+            controller.persistsMandarinMode = true
             feedback = AndroidHapticKeyFeedback(this@NaviInputMethodService)
             onNextKeyboard = { switchNextKeyboard() }
             onDismissKeyboard = { requestHideSelf(0) }
-            onOpenSettings = { openContainerApp() }
+            onOpenSettings = { openContainerApp(openVoiceSettings = false) }
+            onOpenVoiceSettings = { openContainerApp(openVoiceSettings = true) }
+            attachVoiceContext(this@NaviInputMethodService)
             reloadFromSettings()
+            controller.applyStoredMandarinMode(NaviSettingsStore.defaults.getBoolean(NaviSettingsKey.mandarinMode, false))
         }
         syncLayoutClass(resources.configuration)
     }
@@ -149,10 +160,10 @@ class NaviInputMethodService :
         decorView?.setViewTreeViewModelStoreOwner(this)
         decorView?.setViewTreeSavedStateRegistryOwner(this)
 
-        return ComposeView(this).apply {
-            layoutParams = android.view.ViewGroup.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        val composeView = ComposeView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
             )
             setViewTreeLifecycleOwner(this@NaviInputMethodService)
             setViewTreeViewModelStoreOwner(this@NaviInputMethodService)
@@ -180,6 +191,16 @@ class NaviInputMethodService :
                     )
                 }
             }
+        }
+        return VoiceAwareImeContainer(this, keyboardModel).apply {
+            layoutParams = android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setViewTreeLifecycleOwner(this@NaviInputMethodService)
+            setViewTreeViewModelStoreOwner(this@NaviInputMethodService)
+            setViewTreeSavedStateRegistryOwner(this@NaviInputMethodService)
+            addView(composeView)
         }
     }
 
@@ -234,6 +255,13 @@ class NaviInputMethodService :
             ) {
                 session.handleExternalHostClear()
             }
+            if (keyboardModel.englishMode &&
+                !isEchoFromRecentImeEdit &&
+                session.overrideOutput == null &&
+                (oldSelStart != newSelStart || oldSelEnd != newSelEnd)
+            ) {
+                keyboardModel.controller.resetEnglishTypingState()
+            }
             if (!session.isComposing && session.overrideOutput == null) {
                 ClipboardHistoryStore.shared.notifyHostInteraction()
             }
@@ -255,6 +283,7 @@ class NaviInputMethodService :
             }
             session.handleExternalHostClear()
         }
+        keyboardModel.abortVoiceBigBangImmediately()
         keyboardModel.resetTransientStateOnHide()
         session.flushMemory()
         session.trimEngineMemory()
@@ -276,6 +305,9 @@ class NaviInputMethodService :
         super.onTrimMemory(level)
         if (::session.isInitialized) {
             session.trimEngineMemory()
+        }
+        if (::keyboardModel.isInitialized) {
+            keyboardModel.trimVoiceEngineMemoryIfLoaded()
         }
     }
 
@@ -309,12 +341,20 @@ class NaviInputMethodService :
         }
     }
 
-    private fun openContainerApp() {
-        NaviSettingsStore.defaults.setBoolean(NaviSettingsKey.openSettingsRequested, true)
+    private fun openContainerApp(openVoiceSettings: Boolean = false) {
+        if (openVoiceSettings) {
+            NaviSettingsStore.defaults.setBoolean(NaviSettingsKey.openVoiceSettingsRequested, true)
+        } else {
+            NaviSettingsStore.defaults.setBoolean(NaviSettingsKey.openSettingsRequested, true)
+        }
         try {
             val intent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true)
+                if (openVoiceSettings) {
+                    putExtra(MainActivity.EXTRA_OPEN_VOICE_SETTINGS, true)
+                } else {
+                    putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true)
+                }
             }
             startActivity(intent)
             requestHideSelf(0)
@@ -488,5 +528,203 @@ private class InputConnectionTextOutput(
         repeat(steps) {
             service.sendDownUpKeyEvents(keyCode)
         }
+    }
+
+    override fun replaceTrailingText(expectedSuffix: String, replacement: String): Boolean {
+        if (expectedSuffix.isEmpty()) return false
+        val ic = service.currentInputConnection ?: return false
+        val before = ic.getTextBeforeCursor(expectedSuffix.length, 0)?.toString() ?: return false
+        if (before != expectedSuffix) return false
+        withBatch { batchIc ->
+            batchIc.deleteSurroundingText(expectedSuffix.length, 0)
+            batchIc.commitText(replacement, 1)
+        }
+        return true
+    }
+}
+
+/**
+ * 監聽單指（或寬指腹拆分雙鄰點）大面積按壓觸發增強語音輸入：
+ * - 自動適配已校準像素與未校準 `0..255` 驅動讀數（`VoiceTouchAreaEvaluator`）；
+ * - 正常點按與 Slide-to-Key 完全透傳至子視圖，僅於大面積按壓保持滿設定延遲時發出合成 `ACTION_CANCEL` 取消誤觸按鍵並進入語音覆層。
+ */
+private class VoiceAwareImeContainer(
+    context: Context,
+    private val model: KeyboardViewModel
+) : FrameLayout(context) {
+
+    private var trackingDown = false
+    private var areaReached = false
+    private var voiceTriggered = false
+    private var swallowedSplitPointer = false
+    private var downTimeMs = 0L
+    private var downUptimeMs = 0L
+    private var downX = 0f
+    private var downY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var maxTouchMajor = 0f
+    private var maxSize = 0f
+    private var lastSample: VoiceTouchAreaEvaluator.Sample? = null
+    private var checkRunnable: Runnable? = null
+
+    private fun cancelCheck() {
+        checkRunnable?.let { removeCallbacks(it) }
+        checkRunnable = null
+    }
+
+    private fun scheduleHoldIfReady() {
+        if (checkRunnable != null || !trackingDown || !areaReached || voiceTriggered) return
+        val elapsed = (android.os.SystemClock.uptimeMillis() - downUptimeMs).coerceAtLeast(0L)
+        val remainingDelay = (model.voiceHoldDelayMs - elapsed).coerceAtLeast(0L)
+        val runnable = Runnable {
+            checkRunnable = null
+            if (trackingDown && areaReached && !voiceTriggered && model.canTriggerVoiceBigBang) {
+                voiceTriggered = true
+                swallowedSplitPointer = false
+                model.cancelPendingTouchesForVoiceTrigger()
+                val cancelEvent = MotionEvent.obtain(
+                    downTimeMs,
+                    android.os.SystemClock.uptimeMillis(),
+                    MotionEvent.ACTION_CANCEL,
+                    lastX,
+                    lastY,
+                    0
+                )
+                super.dispatchTouchEvent(cancelEvent)
+                cancelEvent.recycle()
+                val nx = (lastX / width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                val ny = (lastY / height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                logTouchSummary(triggered = true)
+                model.beginVoiceBigBang(nx, ny, VoiceTriggerMode.THUMB_HOLD)
+            }
+        }
+        checkRunnable = runnable
+        postDelayed(runnable, remainingDelay)
+    }
+
+    private fun logTouchSummary(triggered: Boolean) {
+        if (!model.voiceInputEnabled) return
+        val dur = android.os.SystemClock.uptimeMillis() - downUptimeMs
+        if (!triggered && dur < 180L) return
+        val s = lastSample
+        VoiceDebugLogger.log(
+            "VOICE-TOUCH",
+            "major=${"%.1f".format(maxTouchMajor)} size=${"%.3f".format(maxSize)} " +
+                "rangeMax=${"%.0f".format(s?.rangeMax ?: 0f)} raw=${s?.isRawDriverScale ?: false} " +
+                "thr=${"%.2f".format(s?.threshold ?: 0f)} area=$areaReached trig=$triggered dur=${dur}ms"
+        )
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val density = resources.displayMetrics.density
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                cancelCheck()
+                voiceTriggered = false
+                areaReached = false
+                swallowedSplitPointer = false
+                maxTouchMajor = 0f
+                maxSize = 0f
+                lastSample = null
+                val topIgnorePx = 44f * density
+                if (model.canTriggerVoiceBigBang && ev.pointerCount == 1 && ev.y >= topIgnorePx) {
+                    trackingDown = true
+                    downTimeMs = ev.downTime
+                    downUptimeMs = android.os.SystemClock.uptimeMillis()
+                    downX = ev.x
+                    downY = ev.y
+                    lastX = ev.x
+                    lastY = ev.y
+                    val sample = VoiceTouchAreaEvaluator.evaluate(
+                        ev,
+                        0,
+                        model.voiceTouchRadiusThresholdDp,
+                        density
+                    )
+                    lastSample = sample
+                    maxTouchMajor = max(maxTouchMajor, sample.effectiveMajor)
+                    maxSize = max(maxSize, sample.size)
+                    if (sample.isLargeArea) {
+                        areaReached = true
+                        scheduleHoldIfReady()
+                    }
+                } else {
+                    trackingDown = false
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (voiceTriggered) {
+                    return true
+                }
+                if (trackingDown && !voiceTriggered && ev.pointerCount == 2) {
+                    val elapsed = android.os.SystemClock.uptimeMillis() - downUptimeMs
+                    val dist = hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1))
+                    if (elapsed <= 85L && dist <= 56f * density) {
+                        areaReached = true
+                        swallowedSplitPointer = true
+                        scheduleHoldIfReady()
+                        return true
+                    } else {
+                        trackingDown = false
+                        cancelCheck()
+                    }
+                } else {
+                    trackingDown = false
+                    cancelCheck()
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (voiceTriggered) {
+                    return true
+                }
+                if (swallowedSplitPointer) {
+                    if (ev.pointerCount <= 2) {
+                        swallowedSplitPointer = false
+                    }
+                    return true
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (voiceTriggered) {
+                    return true
+                }
+                if (trackingDown) {
+                    lastX = ev.x
+                    lastY = ev.y
+                    val sample = VoiceTouchAreaEvaluator.evaluate(
+                        ev,
+                        0,
+                        model.voiceTouchRadiusThresholdDp,
+                        density
+                    )
+                    lastSample = sample
+                    maxTouchMajor = max(maxTouchMajor, sample.effectiveMajor)
+                    maxSize = max(maxSize, sample.size)
+                    if (!areaReached && sample.isLargeArea) {
+                        areaReached = true
+                        scheduleHoldIfReady()
+                    }
+                    if (hypot(ev.x - downX, ev.y - downY) > 28f * density) {
+                        trackingDown = false
+                        cancelCheck()
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val wasTracking = trackingDown
+                trackingDown = false
+                swallowedSplitPointer = false
+                cancelCheck()
+                if (voiceTriggered) {
+                    voiceTriggered = false
+                    model.endVoiceBigBang(commit = ev.actionMasked != MotionEvent.ACTION_CANCEL)
+                    return true
+                } else if (wasTracking) {
+                    logTouchSummary(triggered = false)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 }

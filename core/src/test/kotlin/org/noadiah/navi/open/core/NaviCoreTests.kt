@@ -967,4 +967,126 @@ class NaviCoreTests {
         assertTrue(memory.hasPersistedFile)
         assertEquals("白相貓", UserMemoryStore(kv).learnedItems("baqsianmau").firstOrNull()?.text)
     }
+
+    @Test
+    fun yingIsSupportedInGninAndInWithWuReadingAnnotation() {
+        val wugniuEngine = makeEngine(EngineOptions(scheme = RomanizationScheme.WUGNIU))
+        val gninTop = wugniuEngine.candidates("gnin", limit = 10).map { it.traditionalText }
+        val inTop = wugniuEngine.candidates("in", limit = 15).map { it.traditionalText }
+        assertTrue(gninTop.contains("癮"), "Expected 癮 in gnin top 10, got $gninTop")
+        assertTrue(inTop.contains("癮"), "Expected 癮 in in top 15, got $inTop")
+
+        val phrase = wugniuEngine.candidates("veqkugnin", limit = 15).map { it.traditionalText }
+        assertTrue(phrase.contains("弗過癮") || phrase.contains("勿過癮"), "Expected 弗過癮/勿過癮 for veqkugnin, got $phrase")
+
+        val yahweEngine = makeEngine(EngineOptions(scheme = RomanizationScheme.YAHWE))
+        val nyinTop = yahweEngine.candidates("nyin", limit = 10).map { it.traditionalText }
+        assertTrue(nyinTop.contains("癮"), "Expected 癮 in Yahwe nyin top 10, got $nyinTop")
+
+        val t9Engine = makeEngine(EngineOptions(letterLayout = LetterLayout.T9))
+        val t9Ying = (t9Engine.candidates("46", limit = 20) + t9Engine.candidates("4646", limit = 20)).map { it.traditionalText }
+        assertTrue(t9Ying.contains("癮"), "Expected 癮 in T9 46/4646, got $t9Ying")
+
+        // 普通話「癮」或詞彙查滬音注音應保留合法 gnin/in
+        val mdEngine = makeEngine(EngineOptions(isMandarinMode = true, showWuReadingInMandarin = true))
+        val guoyin = mdEngine.candidates("guoyin", limit = 12).firstOrNull { it.traditionalText == "過癮" }
+        assertNotNull(guoyin)
+        assertTrue(guoyin!!.wuReading?.let { it.contains("gnin") || it.contains("in") } == true)
+    }
+
+    @Test
+    fun deLeqTernaryComplementDisambiguationAndSelectionPrefs() {
+        val engine = makeEngine(EngineOptions(scheme = RomanizationScheme.WUGNIU))
+        val cases = listOf(
+            "bauleqkhua" to "跑得快",
+            "kaonleqhau" to "講得好",
+            "kaonleqlaulinkuaon" to "講得老靈光",
+            "chiqleqloq" to "喫得落",
+            "khoeleqci" to "看得見",
+            "thinleqton" to "聽得懂",
+            "maleqchi" to "買得起",
+            "kuleqchi" to "過得去",
+            "tseuleqme" to "走得慢",
+            "tseuleqdon" to "走得動",
+            "bauleqveqkhua" to "跑得弗快"
+        )
+        for ((input, expected) in cases) {
+            val top = engine.candidates(input, limit = 5).map { it.traditionalText }
+            assertEquals(expected, top.firstOrNull(), "Input $input expected top1=$expected, got $top")
+        }
+
+        // 上下文「跑」之後打「得快」應優選「得快」
+        val withCtx = engine.lookupCandidatesTouchSamples("leqkhua", limit = 10, touchSamples = emptyMap(), composingContext = "跑")
+            .candidates.take(3).map { it.traditionalText }
+        assertEquals("得快", withCtx.firstOrNull(), "Context 跑 + leqkhua got $withCtx")
+
+        // 非補語語境不得誤搶首選（例如一般兩字詞、疑問句、主從等）
+        val nonComplementChecks = listOf(
+            "bauleq" to "跑勒",
+            "chiqleqva" to "喫勒伐",
+            "chiqleqlianuoe" to "喫勒兩碗",
+            "maleqizaon" to "買勒衣裳",
+            "zyuleqzaonhe" to "住勒上海",
+            "nonleqchiqve" to "儂勒喫飯"
+        )
+        for ((input, disallowedAsDe) in nonComplementChecks) {
+            val top1 = engine.candidates(input, limit = 5).firstOrNull()?.traditionalText ?: ""
+            assertFalse(
+                top1.contains("得") && !disallowedAsDe.contains("得"),
+                "Non-complement $input should not rank 「得」 #1, got $top1"
+            )
+        }
+
+        // selectionPrefs 手動選字與撤銷學習（搭配上下文「跑」取得「得快」並學習偏好）
+        val leqkhuaCandidates = engine.lookupCandidatesTouchSamples("leqkhua", limit = 12, touchSamples = emptyMap(), composingContext = "跑").candidates
+        val picked = leqkhuaCandidates.firstOrNull { it.traditionalText == "得快" }
+        assertNotNull(picked)
+        engine.recordSelection("leqkhua", picked!!)
+        assertEquals("得快", engine.candidates("leqkhua", limit = 5).firstOrNull()?.traditionalText)
+        engine.undoLastSelection()
+
+        // 吳語協會式 baulehkhua
+        val yahweEngine = makeEngine(EngineOptions(scheme = RomanizationScheme.YAHWE))
+        val yahweTop = yahweEngine.candidates("baulehkhua", limit = 5).firstOrNull()?.traditionalText
+        assertEquals("跑得快", yahweTop)
+
+        // 九鍵樂格配對
+        val t9Engine = makeEngine(EngineOptions(letterLayout = LetterLayout.T9))
+        val t9Cases = listOf(
+            "2285375482" to "跑得快",
+            "5266537428" to "講得好",
+            "2447537567" to "喫得落"
+        )
+        for ((digits, expected) in t9Cases) {
+            val top = t9Engine.candidates(digits, limit = 5).map { it.traditionalText }
+            assertTrue(top.contains(expected), "T9 $digits expected $expected in top 5, got $top")
+        }
+        val t9BauLeq = t9Engine.candidates("228537", limit = 5).firstOrNull()?.traditionalText ?: ""
+        assertFalse(t9BauLeq == "跑得")
+    }
+
+    @Test
+    fun onboardingTypingModeApplySetsAndRestoresPresets() {
+        val store = InMemoryKeyValueStore()
+        OnboardingTypingMode.apply(OnboardingTypingMode.MANDARIN_HAIPAI, store = store, preserveExistingWuScheme = false)
+        assertEquals(OnboardingTypingMode.MANDARIN_HAIPAI, OnboardingTypingMode.current(store))
+        assertTrue(store.getBoolean(NaviSettingsKey.mandarinMode, false))
+        assertEquals(RomanizationScheme.QIAN_NAIRONG.rawValue, store.getString(NaviSettingsKey.scheme))
+        assertTrue(store.getBoolean(NaviSettingsKey.mandarinShowWuReading, false))
+        assertTrue(store.getBoolean(NaviSettingsKey.mandarinPinyin, false))
+
+        OnboardingTypingMode.apply(OnboardingTypingMode.WU_PINYIN, store = store, preserveExistingWuScheme = false)
+        assertEquals(OnboardingTypingMode.WU_PINYIN, OnboardingTypingMode.current(store))
+        assertFalse(store.getBoolean(NaviSettingsKey.mandarinMode, true))
+        assertEquals(RomanizationScheme.WUGNIU.rawValue, store.getString(NaviSettingsKey.scheme))
+    }
+
+    @Test
+    fun onboardingRouteReDisplaysForExistingUsersUpgradingToV3() {
+        assertEquals(3, NaviSettingsKey.currentRomanizationIntroVersion)
+        assertEquals(OnboardingRoute.FULL, OnboardingRoute.resolve(0, false, 0))
+        assertEquals(OnboardingRoute.ROMANIZATION_UPDATE, OnboardingRoute.resolve(2, true, 2))
+        assertEquals(OnboardingRoute.MAIN, OnboardingRoute.resolve(2, true, 3))
+        assertEquals(OnboardingRoute.FULL, OnboardingRoute.resolve(2, true, 3, forceFull = true))
+    }
 }

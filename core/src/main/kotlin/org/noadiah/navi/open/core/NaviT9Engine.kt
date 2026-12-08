@@ -968,8 +968,9 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
         }
     }
 
-    if (parsed.isPureDigitsWithoutTone && uCount >= 4 && exactFullEntries.isEmpty()) {
-        val hasStrongMultiWu = bestPath?.parts?.any { it.reading.contains(' ') && it.score >= 6_500 } == true
+    if (parsed.isPureDigitsWithoutTone && uCount >= 4) {
+        val hasExactFullWu = exactFullEntries.isNotEmpty()
+        val hasStrongMultiWu = hasExactFullWu || (bestPath?.parts?.any { it.reading.contains(' ') && it.score >= 6_500 } == true)
         val hasStrongAcronym = uCount in 2..5 && (acronymEntries.firstOrNull()?.score ?: 0) >= 8_000
         val digitsStr = parsed.firstDigitChunk.joinToString("")
         val engHits = lookupEnglishT9WordsLocked(digitsStr, 2)
@@ -986,15 +987,39 @@ internal fun NaviLexiconEngine.computeT9(input: String, limit: Int): LookupResul
                 out.removeAll { it.text == engCand.text }
                 out.add(0, engCand)
                 seen.add(engCand.text)
-            } else {
-                add(engCand)
+            } else if (seen.add(engCand.text)) {
+                out.add(min(out.size, 5), engCand)
+            }
+            for (secondHit in engHits.drop(1)) {
+                if (seen.add(secondHit.display)) {
+                    val secondCand = Candidate(
+                        text = secondHit.display,
+                        traditionalText = secondHit.display,
+                        reading = secondHit.display,
+                        matchedInput = fullRaw,
+                        kind = CandidateKind.English
+                    )
+                    out.add(min(out.size, 6), secondCand)
+                }
+            }
+        } else if (uCount >= 5 && !hasStrongMultiWu && !hasStrongAcronym) {
+            for (prefHit in lookupEnglishT9PrefixLocked(digitsStr, 2)) {
+                add(
+                    Candidate(
+                        text = prefHit.display,
+                        traditionalText = prefHit.display,
+                        reading = prefHit.display,
+                        matchedInput = fullRaw,
+                        kind = CandidateKind.English
+                    )
+                )
             }
         }
     }
 
     val topOut = out.firstOrNull { it.matchedInput == fullRaw && !it.isEmoji }
     val resolvedPreedit = if (topOut?.kind == CandidateKind.English) {
-        topOut.text.lowercase()
+        topOut.text.lowercase().replace("'", "").take(uCount)
     } else {
         formatT9Preedit(
             primaryCandidate = topOut,
@@ -1177,9 +1202,13 @@ private fun NaviLexiconEngine.evaluateT9LatticeViterbi(
             for (base in best[i]) {
                 var best1: Pair<Int, NaviLexiconEngine.Entry>? = null
                 var best2: Pair<Int, NaviLexiconEngine.Entry>? = null
+                var deLeqStep: Pair<Int, NaviLexiconEngine.Entry>? = null
+                val prevPart = base.parts.lastOrNull()
+                val prevPrevPart = if (base.parts.size >= 2) base.parts[base.parts.size - 2] else null
                 for (entry in entries) {
                     val s = base.score + entry.score - segmentPenalty - sp.penalty + contextBonus(
-                        prev = base.parts.lastOrNull(),
+                        prevPrev = prevPrevPart,
+                        prev = prevPart,
                         curr = entry,
                         spanLength = effectiveSpanLength,
                         isStart = isStart,
@@ -1191,8 +1220,20 @@ private fun NaviLexiconEngine.evaluateT9LatticeViterbi(
                     } else if (best2 == null || s > best2.first) {
                         best2 = s to entry
                     }
+                    if (!isEnd && (!isStart || effectivePreviousContext != null) && entry.text == "得" && entry.reading == "leq") {
+                        val pText = prevPart?.text ?: effectivePreviousContext
+                        if (pText != null && NaviLexiconEngine.isComplementTakingPredicate(pText)) {
+                            deLeqStep = s to entry
+                        }
+                    }
                 }
-                for (chosen in listOfNotNull(best1, best2)) {
+                val stepsToEmit = ArrayList<Pair<Int, NaviLexiconEngine.Entry>>(3)
+                best1?.let { stepsToEmit.add(it) }
+                best2?.let { stepsToEmit.add(it) }
+                if (deLeqStep != null && stepsToEmit.none { it.second.text == deLeqStep.second.text && it.second.reading == deLeqStep.second.reading }) {
+                    stepsToEmit.add(deLeqStep)
+                }
+                for (chosen in stepsToEmit) {
                     best[sp.endUnit].add(
                         T9EvaluatedPath(
                             score = chosen.first,
@@ -2155,8 +2196,9 @@ internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, lim
         }
     }
 
-    if (parsed.isPureDigitsWithoutTone && uCount >= 4 && exactFullParts.isEmpty()) {
-        val hasStrongMultiMd = bestPath?.parts?.any { it.pinyin.contains(' ') && it.score >= 6_500 } == true
+    if (parsed.isPureDigitsWithoutTone && uCount >= 4) {
+        val hasExactFullMd = exactFullParts.isNotEmpty()
+        val hasStrongMultiMd = hasExactFullMd || (bestPath?.parts?.any { it.pinyin.contains(' ') && it.score >= 6_500 } == true)
         val hasStrongAcronym = uCount in 2..5 && (acronymParts.firstOrNull()?.score ?: 0) >= 8_000
         val digitsStr = parsed.firstDigitChunk.joinToString("")
         val engHits = lookupEnglishT9WordsLocked(digitsStr, 2)
@@ -2173,8 +2215,32 @@ internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, lim
                 out.removeAll { it.text == engCand.text }
                 out.add(0, engCand)
                 seen.add(engCand.text)
-            } else {
-                add(engCand)
+            } else if (seen.add(engCand.text)) {
+                out.add(min(out.size, 5), engCand)
+            }
+            for (secondHit in engHits.drop(1)) {
+                if (seen.add(secondHit.display)) {
+                    val secondCand = Candidate(
+                        text = secondHit.display,
+                        traditionalText = secondHit.display,
+                        reading = secondHit.display,
+                        matchedInput = fullRaw,
+                        kind = CandidateKind.English
+                    )
+                    out.add(min(out.size, 6), secondCand)
+                }
+            }
+        } else if (uCount >= 5 && !hasStrongMultiMd && !hasStrongAcronym) {
+            for (prefHit in lookupEnglishT9PrefixLocked(digitsStr, 2)) {
+                add(
+                    Candidate(
+                        text = prefHit.display,
+                        traditionalText = prefHit.display,
+                        reading = prefHit.display,
+                        matchedInput = fullRaw,
+                        kind = CandidateKind.English
+                    )
+                )
             }
         }
     }
@@ -2235,7 +2301,7 @@ internal fun NaviLexiconEngine.computeMandarinT9ReverseLookup(input: String, lim
 
     val topPrimary = out.firstOrNull { it.matchedInput == fullRaw && !it.isEmoji }
     val resolvedPreedit = if (topPrimary?.kind == CandidateKind.English) {
-        topPrimary.text.lowercase()
+        topPrimary.text.lowercase().replace("'", "").take(uCount)
     } else {
         formatMandarinT9Preedit(
             primaryCandidate = topPrimary,

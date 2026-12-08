@@ -331,6 +331,7 @@ class NaviLexiconEngine(
     )
 
     internal data class EnglishHit(
+        val key: String,
         val display: String,
         val rank: Int,
         val isCanonicalSpecial: Boolean
@@ -423,7 +424,7 @@ class NaviLexiconEngine(
     internal var t9State: T9DatabaseState? = null
 
     /** 鎖序：`lock` → `optionsLock` → `syllabifierLock`，絕不反向持有。 */
-    private val lock = ReentrantLock()
+    internal val lock = ReentrantLock()
     private val optionsLock = ReentrantLock()
     internal val syllabifierLock = ReentrantLock()
 
@@ -443,6 +444,7 @@ class NaviLexiconEngine(
     private val functionWordReadingsByText: Map<String, Set<String>>
     private val fwTagByTextAndReading: Map<String, String>
     internal val baseSyllables: Set<String>
+    internal val basePinyinSyllables: Set<String>
     internal val devoicedDbSyllables: Set<String>
     internal val dbSyllableTopScore: Map<String, Int>
 
@@ -460,6 +462,7 @@ class NaviLexiconEngine(
     internal val t9MandarinCache = CostBoundedCache<List<MandarinPart>>(budget = 6_000)
     private val mandarinWordCache = CostBoundedCache<List<MandarinPart>>(budget = 16_000)
     private val mandarinSentencePathsCache = CostBoundedCache<List<MandarinPath>>(budget = 8_000)
+    private val englishPrefixCache = CostBoundedCache<List<EnglishHit>>(budget = 4_000)
     private val tokenChoiceCache = HashMap<String, ResolvedTokenSegmentations>()
     internal val sentencePathsCache = CostBoundedCache<List<SentencePath>>(budget = 8_000)
     private val knownWordCache = HashMap<String, Boolean>()
@@ -472,7 +475,9 @@ class NaviLexiconEngine(
     internal var _options: EngineOptions = options.copy()
     private var lastCommittedText: String? = null
     private var previousLastCommittedText: String? = null
-    private var transientComposingContext: String? = null
+    internal var transientComposingContext: String? = null
+    internal var asrConfusionIndex: ASRConfusionIndex? = null
+    internal var mandarinWuHomophonesCache: MandarinWuHomophoneMap? = null
     internal val effectivePreviousContext: String?
         get() = transientComposingContext?.takeIf { it.isNotEmpty() } ?: lastCommittedText
     private var cachedCoinedRevision: Int = -1
@@ -523,7 +528,7 @@ class NaviLexiconEngine(
         lock.withLock { syncPendingStagedOptionsLocked() }
     }
 
-    private fun syncPendingStagedOptionsLocked() {
+    internal fun syncPendingStagedOptionsLocked() {
         val target = optionsLock.withLock { _stagedOptions.copy() }
         if (_options != target) {
             applyOptionsLocked(target)
@@ -558,6 +563,7 @@ class NaviLexiconEngine(
             t9MandarinCache.removeAll()
             mandarinWordCache.removeAll()
             mandarinSentencePathsCache.removeAll()
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
             wuAnnotationCache.clear()
@@ -569,6 +575,7 @@ class NaviLexiconEngine(
             t9WordCache.removeAll()
             mandarinWordCache.removeAll()
             mandarinSentencePathsCache.removeAll()
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
             wuAnnotationCache.clear()
@@ -613,6 +620,7 @@ class NaviLexiconEngine(
 
         val pinyin = HashSet<String>()
         db.query("SELECT text FROM pinyin_syllable") { pinyin.add(it.string(0)) }
+        basePinyinSyllables = pinyin
         pinyinSyllabifier = Syllabifier(syllables = pinyin)
         pinyinInputSyllabifier = Syllabifier(syllables = pinyin, initials = mandarinStandaloneInitials)
         isMandarinLookupActive = options.isMandarinMode
@@ -1813,6 +1821,7 @@ class NaviLexiconEngine(
                 t9WordCache.removeAll()
                 t9MandarinCache.removeAll()
             }
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
             mandarinSentencePathsCache.removeAll()
@@ -1845,6 +1854,7 @@ class NaviLexiconEngine(
             mandarinSentencePathsCache.removeAll()
             t9WordCache.removeAll()
             t9MandarinCache.removeAll()
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
         }
@@ -1866,6 +1876,7 @@ class NaviLexiconEngine(
             mandarinSentencePathsCache.removeAll()
             t9WordCache.removeAll()
             t9MandarinCache.removeAll()
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
         }
@@ -1889,6 +1900,7 @@ class NaviLexiconEngine(
             t9MandarinCache.removeAll()
             mandarinWordCache.removeAll()
             mandarinSentencePathsCache.removeAll()
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
         }
@@ -1930,12 +1942,14 @@ class NaviLexiconEngine(
             t9MandarinCache.removeAll()
             mandarinWordCache.removeAll()
             mandarinSentencePathsCache.removeAll()
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
             knownWordCache.clear()
             glossCache.clear()
             hasGlossEntry.clear()
             wuAnnotationCache.clear()
+            asrConfusionIndex = null
             db.releaseMemory()
             t9State?.db?.releaseMemory()
         }
@@ -1959,6 +1973,7 @@ class NaviLexiconEngine(
             t9MandarinCache.removeAll()
             mandarinWordCache.removeAll()
             mandarinSentencePathsCache.removeAll()
+            englishPrefixCache.removeAll()
             tokenChoiceCache.clear()
             sentencePathsCache.removeAll()
         }
@@ -2621,13 +2636,15 @@ class NaviLexiconEngine(
         } else {
             0
         }
+        val allWuComplete = tokens.isNotEmpty() && tokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
+        val effectiveWuExactScore = if (allWuComplete) literalExactTopScore else 0
         val englishOutcome = evaluateEnglishGateLocked(
             parsed = p,
             wuTokens = tokens,
             mandarinTokens = pinyinSeg.tokens,
             coinedCount = coinedEntries.size,
-            exactWuCount = exactTokens.size,
-            exactWuTopScore = literalExactTopScore,
+            exactWuCount = if (allWuComplete) exactTokens.size else 0,
+            exactWuTopScore = effectiveWuExactScore,
             exactMandarinCount = exactMandarinCount,
             exactMandarinTopScore = exactMandarinTopScore,
             hasSharpTouch = hasSharpTouch
@@ -2641,7 +2658,19 @@ class NaviLexiconEngine(
             tokens.size > pinyinSeg.syllables.size &&
             tokens.withIndex().any { it.index > 0 && diphthongSplitVowels.contains(it.value.text) }
 
+        val shouldBlockFuzzyForEnglishPrefix = !shouldPromoteEnglish &&
+            englishOutcome == null &&
+            touchSamples.isEmpty() &&
+            hasUnambiguousEnglishPrefixLocked(
+                parsed = p,
+                wuTokens = tokens,
+                mandarinTokens = pinyinSeg.tokens,
+                literalExactTopScore = effectiveWuExactScore,
+                hasSharpTouch = hasSharpTouch
+            )
+
         val latticeOutcome: FuzzyLatticeOutcome? = if (!shouldPromoteEnglish &&
+            !shouldBlockFuzzyForEnglishPrefix &&
             n in 2..24 &&
             !(exactMandarinCount > 0 && !hasSharpTouch && literalExactTopScore == 0 && (isLiteralWuClearlyBroken || hasSplitDiphthongExactMandarin))
         ) {
@@ -2675,7 +2704,10 @@ class NaviLexiconEngine(
 
         if (shouldPromoteEnglish) {
             add(englishOutcome!!.first)
-            pinnedHeadCount = 1
+            for (prefCand in promotedEnglishContinuationCandidatesLocked(whole, fullRaw, limit = 2)) {
+                add(prefCand)
+            }
+            pinnedHeadCount = out.size
         }
 
         if (latticeOutcome != null && latticeOutcome.promotesToPrimary) {
@@ -2876,8 +2908,24 @@ class NaviLexiconEngine(
         if (!shouldPromoteMandarin) {
             for (mc in mandarinCandidates) add(mc)
         }
-        if (!shouldPromoteEnglish && englishOutcome != null) {
-            add(englishOutcome.first)
+        if (!shouldPromoteEnglish && englishOutcome != null && seen.add(englishOutcome.first.text)) {
+            val insertIdx = min(out.size, 5)
+            out.add(insertIdx, englishOutcome.first)
+            pinnedHeadCount = max(pinnedHeadCount, min(insertIdx + 1, out.size))
+        }
+        if (!shouldPromoteEnglish && englishOutcome == null) {
+            pinnedHeadCount = appendMixedEnglishPrefixesLocked(
+                parsed = p,
+                wuTokens = tokens,
+                mandarinTokens = pinyinSeg.tokens,
+                coinedCount = coinedEntries.size,
+                exactWuTopScore = effectiveWuExactScore,
+                exactMandarinTopScore = if (exactMandarinCount > 0) 6_500 else 0,
+                hasSharpTouch = hasSharpTouch,
+                out = out,
+                seen = seen,
+                pinnedHeadCount = pinnedHeadCount
+            )
         }
 
         val prefixTokenSequences = ArrayList<List<Syllabifier.Token>>()
@@ -2944,9 +2992,17 @@ class NaviLexiconEngine(
         if (activeTokens.size >= 3 && out.firstOrNull()?.matchedInput == fullRaw && out.size > pinnedHeadCount) {
             val head = out.subList(0, pinnedHeadCount).toList()
             val tail = out.subList(pinnedHeadCount, out.size).withIndex().sortedWith { lhs, rhs ->
-                val lenA = lhs.value.text.codePointLen()
-                val lenB = rhs.value.text.codePointLen()
-                if (lenA != lenB) lenB.compareTo(lenA) else lhs.index.compareTo(rhs.index)
+                val lhsFull = lhs.value.matchedInput == fullRaw || lhs.value.isEmoji
+                val rhsFull = rhs.value.matchedInput == fullRaw || rhs.value.isEmoji
+                if (lhsFull != rhsFull) {
+                    return@sortedWith if (lhsFull) -1 else 1
+                }
+                if (!lhsFull) {
+                    val lenA = lhs.value.text.codePointLen()
+                    val lenB = rhs.value.text.codePointLen()
+                    if (lenA != lenB) return@sortedWith lenB.compareTo(lenA)
+                }
+                lhs.index.compareTo(rhs.index)
             }.map { it.value }
             out = ArrayList<Candidate>(head.size + tail.size).apply {
                 addAll(head)
@@ -2954,7 +3010,8 @@ class NaviLexiconEngine(
             }
         }
 
-        val resolvedPreedit = if (shouldPromoteEnglish) {
+        val primaryIsEnglish = shouldPromoteEnglish || out.firstOrNull()?.kind == CandidateKind.English
+        val resolvedPreedit = if (primaryIsEnglish) {
             whole
         } else {
             formatPreedit(activeTokens, p, seg, opts.scheme)
@@ -3272,8 +3329,8 @@ class NaviLexiconEngine(
                             val isCurrEnd = partIdx + 1 == bestPath.parts.size
                             val isNextEnd = partIdx + 2 == bestPath.parts.size
                             val hasStrongPair = (len >= 2 && part.score >= 2000) ||
-                                (prevPart != null && contextBonus(prevPart, part, len, false, isCurrEnd) >= 3400) ||
-                                (nextPart != null && contextBonus(part, nextPart, 1, false, isNextEnd) >= 3400)
+                                (prevPart != null && contextBonus(prev = prevPart, curr = part, spanLength = len, isStart = false, isEnd = isCurrEnd) >= 3400) ||
+                                (nextPart != null && contextBonus(prev = part, curr = nextPart, spanLength = 1, isStart = false, isEnd = isNextEnd) >= 3400)
                             if (!hasStrongPair) {
                                 allEditedSupported = false
                                 break
@@ -3301,7 +3358,7 @@ class NaviLexiconEngine(
                         ) {
                             val prevPart = if (partIdx > 0) bestPath.parts[partIdx - 1] else null
                             val isCurrEnd = partIdx + 1 == bestPath.parts.size
-                            val strongPrev = prevPart != null && contextBonus(prevPart, part, 1, false, isCurrEnd) >= 3400
+                            val strongPrev = prevPart != null && contextBonus(prev = prevPart, curr = part, spanLength = 1, isStart = false, isEnd = isCurrEnd) >= 3400
                             if (!strongPrev) {
                                 leavesDanglingSplitVowel = true
                                 break
@@ -3628,13 +3685,18 @@ class NaviLexiconEngine(
         } else {
             emptyMap()
         }
-        if (selectionBoosts.isEmpty()) return entries
+        val prevTrimmed = effectivePreviousContext?.trim() ?: ""
+        val boostsComplementDeLeq = prevTrimmed.isNotEmpty() && complementTakingVerbs.contains(prevTrimmed)
+        if (selectionBoosts.isEmpty() && !boostsComplementDeLeq) return entries
         var anyBoosted = false
         val adjusted = entries.map { orig ->
             var delta = 0
             val target = selectionPreferenceTargetLocked(orig.text, orig.reading, orig.fwTag)
             if (target != null) {
                 delta += selectionBoosts[target] ?: 0
+            }
+            if (boostsComplementDeLeq && orig.text == "得" && orig.reading == "leq") {
+                delta += 2_200
             }
             if (delta != 0) {
                 anyBoosted = true
@@ -4402,6 +4464,7 @@ class NaviLexiconEngine(
     // MARK: - Contextual Sentence Composition (Viterbi + Collocation LM)
 
     internal fun contextBonus(
+        prevPrev: Entry? = null,
         prev: Entry?,
         curr: Entry,
         spanLength: Int,
@@ -4412,6 +4475,9 @@ class NaviLexiconEngine(
         if (spanLength >= 2) {
             bonus += 5_500 * (spanLength - 1)
         }
+        if (isEnd && !isStart && nonFinalPureDegreeAdverbs.contains(curr.text)) {
+            bonus -= 4_500
+        }
         if (isStart) {
             if (pronouns.contains(curr.text)) {
                 bonus += 1_500
@@ -4419,8 +4485,21 @@ class NaviLexiconEngine(
                 bonus += 1_400
             }
         }
+        val effectivePrevText = prev?.text ?: if (isStart) effectivePreviousContext else null
+        if (curr.text == "得" && curr.reading == "leq") {
+            if (isEnd || effectivePrevText == null) {
+                bonus -= 8_500
+            } else if (isStart) {
+                val ctxText = effectivePreviousContext
+                if (ctxText != null && isComplementTakingPredicate(ctxText)) {
+                    bonus += 3_300
+                }
+            }
+        }
         if (isEnd && spanLength == 1) {
-            if (sentenceFinalParticles.contains(curr.text)) {
+            if (curr.fwTag == "{leq}") {
+                bonus += 1_550
+            } else if (sentenceFinalParticles.contains(curr.text)) {
                 bonus += 1_550
             } else if (curr.fwTag == "{leq/laq}" || (curr.text == "在" && curr.reading == "leq")) {
                 bonus -= 900
@@ -4431,7 +4510,7 @@ class NaviLexiconEngine(
                 when {
                     demonstratives.contains(curr.text) -> bonus += 4_200
                     transitivePredicates.contains(curr.text) -> bonus += 3_200
-                    commonPredicates.contains(curr.text) || curr.fwTag != null -> bonus += 2_400
+                    commonPredicates.contains(curr.text) || complementTakingVerbs.contains(curr.text) || (isGrammaticalFunctionTag(curr.fwTag) && curr.fwTag != "{leq}") -> bonus += 2_400
                 }
                 if (mandarinPronouns.contains(prev.text) && (curr.text == "在" || curr.text.startsWith("在"))) {
                     bonus += 5_000
@@ -4445,6 +4524,7 @@ class NaviLexiconEngine(
             if (progressiveMarkers.contains(prev.text) &&
                 !progressiveMarkers.contains(curr.text) &&
                 !pureAdverbsIncompatibleWithDegree.contains(curr.text) &&
+                !nonProgressivePredicates.contains(curr.text) &&
                 (commonPredicates.contains(curr.text) || transitivePredicates.contains(curr.text) || interrogativeWords.contains(curr.text))
             ) {
                 bonus += 3_600
@@ -4476,12 +4556,45 @@ class NaviLexiconEngine(
             }
             val prevChars = prev.text.toCodePointStrings()
             val prevTail = if (prevChars.size >= 2) prevChars.last() else prev.text
-            if (complementTakingVerbs.contains(prev.text) || complementTakingVerbs.contains(prevTail)) {
+            val prevAllowsDeComplement = !isGrammaticalFunctionTag(prev.fwTag) || prev.fwTag == "{ku}"
+            if (prevAllowsDeComplement && isComplementTakingPredicate(prev.text)) {
                 if (curr.text == "得" && !isEnd) {
-                    bonus += 2_750
+                    bonus += if (curr.reading == "leq") 3_300 else 3_200
                 } else if (complementMarkers.contains(curr.text) && curr.text != "得") {
                     bonus += 1_850
                 }
+            } else if (!isGrammaticalFunctionTag(prev.fwTag) &&
+                complementTakingVerbs.contains(prevTail) &&
+                complementMarkers.contains(curr.text) &&
+                curr.text != "得"
+            ) {
+                bonus += 1_850
+            }
+            if (prev.text == "得") {
+                val headPred = prevPrev?.text ?: effectivePreviousContext
+                val hasValidHead = headPred?.let { isComplementTakingPredicate(it) } ?: (prev.reading != "leq")
+                if (hasValidHead && isValidPostDeComplement(curr, headPredicate = headPred, isEnd = isEnd)) {
+                    bonus += if (prev.reading == "leq") 10_650 else 3_600
+                    if (corePotentialComplementMarkers.contains(curr.text) || curr.text == "去") {
+                        bonus += 2_000
+                    } else if (headPred != null && motionSpeedVerbs.contains(headPred) && curr.text == "慢") {
+                        bonus += 2_400
+                    }
+                } else if (prev.reading == "leq") {
+                    bonus -= 5_000
+                }
+            }
+            if ((prev.fwTag == "{leq}" || (prevChars.size >= 2 && prev.text.endsWith("了") && prev.reading.endsWith(" leq"))) &&
+                determinersAndNumerals.contains(curr.text)
+            ) {
+                bonus += 2_800
+            }
+            if (!isGrammaticalFunctionTag(prev.fwTag) &&
+                qualitativeAdjectives.contains(prev.text) &&
+                !determinersAndNumerals.contains(prev.text) &&
+                classifiers.contains(curr.text)
+            ) {
+                bonus -= 6_500
             }
             if (curr.text == "個" && curr.reading == "ku" &&
                 (determinersAndNumerals.contains(prev.text) || determinersAndNumerals.contains(prevTail) || demonstratives.contains(prev.text))
@@ -4531,9 +4644,13 @@ class NaviLexiconEngine(
                 for (base in best[i]) {
                     var bestStep1: Pair<Int, Entry>? = null
                     var bestStep2: Pair<Int, Entry>? = null
+                    var deLeqStep: Pair<Int, Entry>? = null
+                    val prevPart = base.parts.lastOrNull()
+                    val prevPrevPart = if (base.parts.size >= 2) base.parts[base.parts.size - 2] else null
                     for (entry in candidatePool) {
                         val s = base.score + entry.score - segmentPenalty + contextBonus(
-                            prev = base.parts.lastOrNull(),
+                            prevPrev = prevPrevPart,
+                            prev = prevPart,
                             curr = entry,
                             spanLength = k,
                             isStart = isStart,
@@ -4545,8 +4662,20 @@ class NaviLexiconEngine(
                         } else if (bestStep2 == null || s > bestStep2.first) {
                             bestStep2 = s to entry
                         }
+                        if (!isEnd && (!isStart || prevCtx != null) && entry.text == "得" && entry.reading == "leq") {
+                            val pText = prevPart?.text ?: prevCtx
+                            if (pText != null && isComplementTakingPredicate(pText)) {
+                                deLeqStep = s to entry
+                            }
+                        }
                     }
-                    for (chosen in listOfNotNull(bestStep1, bestStep2)) {
+                    val stepsToEmit = ArrayList<Pair<Int, Entry>>(3)
+                    bestStep1?.let { stepsToEmit.add(it) }
+                    bestStep2?.let { stepsToEmit.add(it) }
+                    if (deLeqStep != null && stepsToEmit.none { it.second.text == deLeqStep.second.text && it.second.reading == deLeqStep.second.reading }) {
+                        stepsToEmit.add(deLeqStep)
+                    }
+                    for (chosen in stepsToEmit) {
                         best[i + k].add(
                             SentencePath(
                                 score = chosen.first,
@@ -4557,14 +4686,21 @@ class NaviLexiconEngine(
                 }
                 if (best[i + k].size > beamSize) {
                     best[i + k].sortByDescending { it.score }
-                    val dedup = ArrayList<SentencePath>(beamSize)
+                    val dedup = ArrayList<SentencePath>(beamSize + 1)
                     val seenText = HashSet<String>()
+                    var pendingDeLeq: SentencePath? = null
                     for (path in best[i + k]) {
                         val joined = path.parts.joinToString("") { it.text }
-                        if (seenText.add(joined)) {
-                            dedup.add(path)
-                            if (dedup.size == beamSize) break
+                        if (!seenText.add(joined)) continue
+                        if (!isEnd && pendingDeLeq == null && path.parts.lastOrNull()?.text == "得" && path.parts.lastOrNull()?.reading == "leq") {
+                            pendingDeLeq = path
                         }
+                        if (dedup.size < beamSize) {
+                            dedup.add(path)
+                        }
+                    }
+                    if (pendingDeLeq != null && dedup.none { it.parts.lastOrNull()?.text == "得" && it.parts.lastOrNull()?.reading == "leq" }) {
+                        dedup.add(pendingDeLeq)
                     }
                     best[i + k].clear()
                     best[i + k].addAll(dedup)
@@ -4816,10 +4952,13 @@ class NaviLexiconEngine(
     private fun disambiguatedTokens(p: ParsedInput): List<Syllabifier.Token> =
         resolveTokenSegmentations(p).primary
 
-    // MARK: - R4 High-Confidence English Recognition & Conflict-Safe Gate
+    // MARK: - R4 High-Confidence English Recognition, Prefix Completion & Next-Word Prediction
 
-    internal fun lookupEnglishWordLocked(rawKey: String): EnglishHit? {
-        if (!hasEnglishTable || rawKey.length !in 2..24 || !rawKey.all { it in 'a'..'z' }) {
+    internal fun lookupEnglishWordLocked(rawKey: String, minLength: Int = 2): EnglishHit? {
+        if (!hasEnglishTable || rawKey.length !in minLength..24 ||
+            !rawKey.all { it in 'a'..'z' || it in '0'..'9' } ||
+            !rawKey.any { it in 'a'..'z' }
+        ) {
             return null
         }
         var found: EnglishHit? = null
@@ -4830,11 +4969,52 @@ class NaviLexiconEngine(
             ) { row ->
                 val disp = row.string(0)
                 val rank = row.int(1)
-                val special = disp != rawKey || canonicalSpecialEnglishKeys.contains(rawKey)
-                found = EnglishHit(display = disp, rank = rank, isCanonicalSpecial = special)
+                val special = (disp != rawKey && rank <= 6_000) || canonicalSpecialEnglishKeys.contains(rawKey)
+                found = EnglishHit(key = rawKey, display = disp, rank = rank, isCanonicalSpecial = special)
             }
         } catch (_: Throwable) {}
         return found
+    }
+
+    internal fun lookupEnglishPrefixLocked(rawPrefix: String, excludingExact: Boolean, limit: Int): List<EnglishHit> {
+        if (!hasEnglishTable || limit <= 0 || rawPrefix.length !in 2..20 ||
+            !rawPrefix.all { it in 'a'..'z' || it in '0'..'9' } ||
+            !rawPrefix.any { it in 'a'..'z' }
+        ) {
+            return emptyList()
+        }
+        val lastCode = rawPrefix.last().code
+        if (lastCode >= Char.MAX_VALUE.code) return emptyList()
+        val cacheKey = "$rawPrefix|${if (excludingExact) 1 else 0}"
+        englishPrefixCache.get(cacheKey)?.let { cached ->
+            return cached.take(limit)
+        }
+        val upperKey = rawPrefix.dropLast(1) + (lastCode + 1).toChar()
+        val prefixLen = rawPrefix.length
+        val hits = ArrayList<EnglishHit>()
+        try {
+            db.query(
+                "SELECT key, COALESCE(text, key), rank FROM english WHERE key >= ? AND key < ?",
+                listOf(SQLiteDatabase.Value.Text(rawPrefix), SQLiteDatabase.Value.Text(upperKey))
+            ) { row ->
+                val key = row.string(0)
+                if (excludingExact && key == rawPrefix) return@query
+                val disp = row.string(1)
+                val rank = row.int(2)
+                val special = (disp != key && rank <= 6_000) || canonicalSpecialEnglishKeys.contains(key)
+                hits.add(EnglishHit(key = key, display = disp, rank = rank, isCanonicalSpecial = special))
+            }
+        } catch (_: Throwable) {}
+        hits.sortWith { lhs, rhs ->
+            val lScore = lhs.rank + max(0, lhs.key.length - prefixLen) * 105 -
+                (if (lhs.isCanonicalSpecial && lhs.key.length <= prefixLen + 2) 120 else 0)
+            val rScore = rhs.rank + max(0, rhs.key.length - prefixLen) * 105 -
+                (if (rhs.isCanonicalSpecial && rhs.key.length <= prefixLen + 2) 120 else 0)
+            if (lScore != rScore) lScore.compareTo(rScore) else lhs.rank.compareTo(rhs.rank)
+        }
+        val capped = hits.take(max(limit, 16))
+        englishPrefixCache.set(capped, forKey = cacheKey, cost = max(1, capped.size))
+        return capped.take(limit)
     }
 
     internal fun lookupEnglishT9WordsLocked(digits: String, limit: Int = 3): List<EnglishHit> {
@@ -4850,11 +5030,277 @@ class NaviLexiconEngine(
                 val disp = row.string(0)
                 val key = row.string(1)
                 val rank = row.int(2)
-                val special = disp != key || canonicalSpecialEnglishKeys.contains(key)
-                out.add(EnglishHit(display = disp, rank = rank, isCanonicalSpecial = special))
+                val special = (disp != key && rank <= 6_000) || canonicalSpecialEnglishKeys.contains(key)
+                out.add(EnglishHit(key = key, display = disp, rank = rank, isCanonicalSpecial = special))
             }
         } catch (_: Throwable) {}
         return out
+    }
+
+    internal fun lookupEnglishT9PrefixLocked(digits: String, limit: Int = 2): List<EnglishHit> {
+        if (!hasEnglishTable || limit <= 0 || digits.length !in 5..16 || !digits.all { it in '2'..'9' }) {
+            return emptyList()
+        }
+        val lastCode = digits.last().code
+        val upperDigits = digits.dropLast(1) + (lastCode + 1).toChar()
+        val dLen = digits.length
+        val hits = ArrayList<EnglishHit>()
+        try {
+            db.query(
+                "SELECT COALESCE(text, key), key, rank FROM english WHERE t9_key > ? AND t9_key < ?",
+                listOf(SQLiteDatabase.Value.Text(digits), SQLiteDatabase.Value.Text(upperDigits))
+            ) { row ->
+                val rank = row.int(2)
+                if (rank > 2_500) return@query
+                val disp = row.string(0)
+                val key = row.string(1)
+                if (key.length > dLen + 5) return@query
+                val special = (disp != key && rank <= 6_000) || canonicalSpecialEnglishKeys.contains(key)
+                hits.add(EnglishHit(key = key, display = disp, rank = rank, isCanonicalSpecial = special))
+            }
+        } catch (_: Throwable) {}
+        hits.sortWith { lhs, rhs ->
+            val lScore = lhs.rank + max(0, lhs.key.length - dLen) * 60
+            val rScore = rhs.rank + max(0, rhs.key.length - dLen) * 60
+            lScore.compareTo(rScore)
+        }
+        return hits.take(limit)
+    }
+
+    override fun englishCompletions(input: String, limit: Int): List<Candidate> {
+        if (limit <= 0 || input.isEmpty() || input.length > 24) return emptyList()
+        if (!input.all { it.code < 128 && (it.isLetter() || it.isDigit() || it == '\'') }) {
+            return emptyList()
+        }
+        val hasApostrophe = input.contains('\'')
+        val normKey = input.lowercase().replace("'", "")
+        if (normKey.isEmpty() || !normKey.any { it in 'a'..'z' }) {
+            return emptyList()
+        }
+        val lettersOnly = input.filter { it.isLetter() }
+        val isAllCaps = lettersOnly.length >= 2 && lettersOnly.all { it.isUpperCase() }
+        val isTitleCase = !isAllCaps && input.first().isUpperCase()
+
+        return lock.withLock {
+            val out = ArrayList<Candidate>(min(limit, 36))
+            val seen = HashSet<String>()
+
+            fun appendWord(rawDisplay: String) {
+                val shaped = applyUserEnglishCasing(rawDisplay, isAllCaps = isAllCaps, isTitleCase = isTitleCase)
+                if (!seen.add(shaped)) return
+                out.add(
+                    Candidate(
+                        text = shaped,
+                        traditionalText = shaped,
+                        reading = shaped,
+                        matchedInput = input,
+                        kind = CandidateKind.English
+                    )
+                )
+            }
+
+            if (normKey.length == 1) {
+                val ch = normKey[0]
+                if (hasApostrophe && ch == 'i') {
+                    for (w in listOf("I'm", "I'll", "I've", "I'd")) appendWord(w)
+                }
+                topSingleLetterEnglishWords[ch]?.let { seeds ->
+                    for (w in seeds) {
+                        appendWord(w)
+                        if (out.size >= limit) return@withLock out
+                    }
+                }
+                return@withLock out
+            }
+
+            // 1. 精確命中與同鍵縮略詞／大寫縮寫並存項
+            val exactHit = lookupEnglishWordLocked(normKey, minLength = 2)
+            val alternates = alternateEnglishForms[normKey].orEmpty()
+            if (hasApostrophe) {
+                for (alt in alternates) if (alt.contains('\'')) appendWord(alt)
+                if (exactHit != null) appendWord(exactHit.display)
+                for (alt in alternates) if (!alt.contains('\'')) appendWord(alt)
+            } else {
+                if (exactHit != null) appendWord(exactHit.display)
+                for (alt in alternates) appendWord(alt)
+            }
+
+            // 2. 前綴補全預測
+            if (out.size < limit) {
+                val prefixes = lookupEnglishPrefixLocked(normKey, excludingExact = true, limit = limit * 2)
+                if (hasApostrophe) {
+                    for (p in prefixes) {
+                        if (p.display.contains('\'')) {
+                            appendWord(p.display)
+                            if (out.size >= limit) return@withLock out
+                        }
+                    }
+                }
+                for (p in prefixes) {
+                    appendWord(p.display)
+                    if (out.size >= limit) return@withLock out
+                }
+            }
+
+            // 3. 輕量拼寫容錯（常見拼寫錯誤表 ＋ 相鄰雙字母換位糾錯）
+            if (out.isEmpty() && normKey.length >= 3) {
+                commonEnglishTypos[normKey]?.let { appendWord(it) }
+                val chars = normKey.toCharArray()
+                for (i in 0 until chars.size - 1) {
+                    if (chars[i] == chars[i + 1]) continue
+                    val swapped = chars.copyOf()
+                    val tmp = swapped[i]
+                    swapped[i] = swapped[i + 1]
+                    swapped[i + 1] = tmp
+                    val probe = String(swapped)
+                    val hit = lookupEnglishWordLocked(probe, minLength = 3)
+                    if (hit != null && (hit.rank <= 8_000 || hit.isCanonicalSpecial)) {
+                        appendWord(hit.display)
+                        if (out.size >= limit) break
+                    }
+                }
+            }
+
+            out.take(limit)
+        }
+    }
+
+    override fun englishNextWordPredictions(previousWord: String, limit: Int): List<Candidate> {
+        if (limit <= 0) return emptyList()
+        val clean = previousWord.trim().lowercase()
+        if (clean.isEmpty()) return emptyList()
+        val nextWords = englishNextWordMap[clean] ?: return emptyList()
+        return nextWords.take(limit).map { w ->
+            Candidate(
+                text = w,
+                traditionalText = w,
+                reading = w,
+                matchedInput = "",
+                kind = CandidateKind.English
+            )
+        }
+    }
+
+    private fun hasUnambiguousEnglishPrefixLocked(
+        parsed: ParsedInput,
+        wuTokens: List<Syllabifier.Token>,
+        mandarinTokens: List<Syllabifier.Token>,
+        literalExactTopScore: Int,
+        hasSharpTouch: Boolean
+    ): Boolean {
+        val n = parsed.letters.size
+        val activeTokens = if (_options.isMandarinMode) mandarinTokens else wuTokens
+        val hasPartialFailure = activeTokens.any { it.kind == Syllabifier.Token.Kind.PARTIAL }
+        val isPureInitialAcronym = activeTokens.size == n && activeTokens.all { it.kind == Syllabifier.Token.Kind.INITIAL }
+        val initialCount = activeTokens.count { it.kind == Syllabifier.Token.Kind.INITIAL }
+        if (parsed.tone1Ends.isNotEmpty() || parsed.apostropheEnds.isNotEmpty() ||
+            !(n in 4..20 || (n == 3 && (hasPartialFailure || (!isPureInitialAcronym && initialCount >= 2)))) ||
+            literalExactTopScore != 0 || hasSharpTouch
+        ) {
+            return false
+        }
+        val isPureWu = wuTokens.isNotEmpty() && wuTokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
+        val isPureMd = mandarinTokens.isNotEmpty() && mandarinTokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
+        if (isPureWu || isPureMd) return false
+        val whole = parsed.letterString(0, n)
+        if (maxChineseAcronymScoreLocked(whole) >= 7_500) return false
+        val topPref = lookupEnglishPrefixLocked(whole, excludingExact = false, limit = 1).firstOrNull() ?: return false
+        if (n == 3) {
+            return topPref.isCanonicalSpecial && topPref.rank <= 1_800
+        }
+        return topPref.rank <= 2_500 || topPref.isCanonicalSpecial
+    }
+
+    private fun promotedEnglishContinuationCandidatesLocked(whole: String, fullRaw: String, limit: Int): List<Candidate> {
+        if (whole.length !in 3..18) return emptyList()
+        val prefixes = lookupEnglishPrefixLocked(whole, excludingExact = true, limit = limit + 2)
+        val out = ArrayList<Candidate>(limit)
+        for (hit in prefixes) {
+            if (hit.rank > 3_500 && !hit.isCanonicalSpecial) continue
+            out.add(
+                Candidate(
+                    text = hit.display,
+                    traditionalText = hit.display,
+                    reading = hit.display,
+                    matchedInput = fullRaw,
+                    kind = CandidateKind.English
+                )
+            )
+            if (out.size >= limit) break
+        }
+        return out
+    }
+
+    private fun appendMixedEnglishPrefixesLocked(
+        parsed: ParsedInput,
+        wuTokens: List<Syllabifier.Token>,
+        mandarinTokens: List<Syllabifier.Token>,
+        coinedCount: Int,
+        exactWuTopScore: Int,
+        exactMandarinTopScore: Int,
+        hasSharpTouch: Boolean,
+        out: ArrayList<Candidate>,
+        seen: HashSet<String>,
+        pinnedHeadCount: Int
+    ): Int {
+        val n = parsed.letters.size
+        if (parsed.tone1Ends.isNotEmpty() || parsed.apostropheEnds.isNotEmpty() ||
+            n !in 3..20 || coinedCount != 0 || hasSharpTouch
+        ) {
+            return pinnedHeadCount
+        }
+        val whole = parsed.letterString(0, n)
+        val fullRaw = parsed.rawString
+        val activeTokens = if (_options.isMandarinMode) mandarinTokens else wuTokens
+        val isPureActive = activeTokens.isNotEmpty() && activeTokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
+        val hasPartialFailure = activeTokens.any { it.kind == Syllabifier.Token.Kind.PARTIAL }
+        val activeExactScore = if (_options.isMandarinMode) exactMandarinTopScore else exactWuTopScore
+        val fullChineseCount = out.takeWhile { it.matchedInput == fullRaw && !it.isEmoji }.size
+
+        if (isPureActive && (fullChineseCount > 0 || activeExactScore >= 4_500)) {
+            return pinnedHeadCount
+        }
+
+        val isPureInitialAcronym = activeTokens.size == n && activeTokens.all { it.kind == Syllabifier.Token.Kind.INITIAL }
+        val initialCount = activeTokens.count { it.kind == Syllabifier.Token.Kind.INITIAL }
+        val hasNonFinalInitial = activeTokens.dropLast(1).any { it.kind == Syllabifier.Token.Kind.INITIAL }
+        val acronymScore = maxChineseAcronymScoreLocked(whole)
+        val isFragmentedStitchedNoise = activeExactScore == 0 &&
+            acronymScore < 7_500 &&
+            (hasPartialFailure || (n >= 3 && !isPureInitialAcronym && (initialCount >= 2 || hasNonFinalInitial)))
+
+        val requireCuratedSpecialOnly = !isFragmentedStitchedNoise && !hasPartialFailure &&
+            fullChineseCount > 0 && activeTokens.lastOrNull()?.kind == Syllabifier.Token.Kind.INITIAL
+
+        val maxAllowedRank = if (n == 3) 2_200 else 5_000
+        val rawHits = lookupEnglishPrefixLocked(whole, excludingExact = true, limit = 4)
+        val fresh = ArrayList<Candidate>(2)
+        for (hit in rawHits) {
+            if (requireCuratedSpecialOnly && !(hit.isCanonicalSpecial && hit.rank <= 2_000 && hit.key.length <= n + 4)) {
+                continue
+            }
+            if (hit.rank > maxAllowedRank && !hit.isCanonicalSpecial) continue
+            if (hit.key.length > n + 8) continue
+            if (seen.contains(hit.display)) continue
+            fresh.add(
+                Candidate(
+                    text = hit.display,
+                    traditionalText = hit.display,
+                    reading = hit.display,
+                    matchedInput = fullRaw,
+                    kind = CandidateKind.English
+                )
+            )
+            if (fresh.size >= 2) break
+        }
+        if (fresh.isEmpty()) return pinnedHeadCount
+
+        val insertAt = if (isFragmentedStitchedNoise) 0 else min(fullChineseCount, min(2, out.size))
+        out.addAll(insertAt, fresh)
+        for (c in fresh) {
+            seen.add(c.text)
+        }
+        return max(pinnedHeadCount, min(insertAt + fresh.size, out.size))
     }
 
     private fun maxChineseAcronymScoreLocked(whole: String): Int {
@@ -4925,6 +5371,8 @@ class NaviLexiconEngine(
         )
 
         val n = whole.length
+        val isCuratedTwoLetter = n == 2 && curatedTwoLetterEnglishKeys.contains(whole)
+        val allowSecondary = n >= 3 || isCuratedTwoLetter
         val isCuratedSpecial = canonicalSpecialEnglishKeys.contains(whole)
         val activeChineseTopScore = if (_options.isMandarinMode) exactMandarinTopScore else exactWuTopScore
         val exactThreshold = if (isCuratedSpecial && n >= 3) 8_000 else 6_500
@@ -4936,20 +5384,25 @@ class NaviLexiconEngine(
             exactMandarinTopScore >= exactThreshold ||
             hasSharpTouch
         ) {
-            return if (n >= 3) (cand to false) else null
+            return if (allowSecondary) (cand to false) else null
         }
 
         val isSingleWuSyl = wuTokens.size == 1 && wuTokens[0].kind == Syllabifier.Token.Kind.SYLLABLE
         val isSingleMdSyl = mandarinTokens.size == 1 && mandarinTokens[0].kind == Syllabifier.Token.Kind.SYLLABLE
-        if (isSingleWuSyl || isSingleMdSyl) {
-            return if (n >= 3) (cand to false) else null
+        val blockedBySingleSyl = if (_options.isMandarinMode) {
+            isSingleMdSyl || (!isCuratedSpecial && isSingleWuSyl)
+        } else {
+            isSingleWuSyl || isSingleMdSyl
+        }
+        if (blockedBySingleSyl) {
+            return if (allowSecondary) (cand to false) else null
         }
 
         val isPureWu = wuTokens.isNotEmpty() && wuTokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
         val isPureMd = mandarinTokens.isNotEmpty() && mandarinTokens.all { it.kind == Syllabifier.Token.Kind.SYLLABLE }
         val acronymScore = maxChineseAcronymScoreLocked(whole)
         if (acronymScore >= 8_000) {
-            return if (n >= 3) (cand to false) else null
+            return if (allowSecondary) (cand to false) else null
         }
 
         if (isPureWu || isPureMd) {
@@ -4958,7 +5411,7 @@ class NaviLexiconEngine(
             ) {
                 return cand to true
             }
-            return if (n >= 3) (cand to false) else null
+            return if (allowSecondary) (cand to false) else null
         }
 
         return cand to true
@@ -5670,13 +6123,13 @@ class NaviLexiconEngine(
         }
 
         val hasSharpTouch = touchSamples.values.any { it.penalty1 <= 1550 }
+        val wuSegForMdEnglish = activeSyllabifier.segment(p.letters, p.forced)
         val englishOutcome: Pair<Candidate, Boolean>? = if (p.tone1Ends.isEmpty() && p.apostropheEnds.isEmpty() && n in 2..24 &&
             lookupEnglishWordLocked(whole) != null
         ) {
-            val wuSeg = activeSyllabifier.segment(p.letters, p.forced)
             evaluateEnglishGateLocked(
                 parsed = p,
-                wuTokens = wuSeg.tokens,
+                wuTokens = wuSegForMdEnglish.tokens,
                 mandarinTokens = tokens,
                 coinedCount = coinedMdParts.size,
                 exactWuCount = 0,
@@ -5691,10 +6144,15 @@ class NaviLexiconEngine(
         val shouldPromoteEnglish = englishOutcome?.second == true
         if (shouldPromoteEnglish) {
             val engCand = englishOutcome!!.first
-            val engOut = ArrayList<Candidate>(out.size + 1)
+            val engOut = ArrayList<Candidate>(out.size + 3)
+            val engSeen = HashSet<String>()
             engOut.add(engCand)
+            engSeen.add(engCand.text)
+            for (cont in promotedEnglishContinuationCandidatesLocked(whole, fullRaw, limit = 2)) {
+                if (engSeen.add(cont.text)) engOut.add(cont)
+            }
             for (existing in out) {
-                if (existing.text != engCand.text) engOut.add(existing)
+                if (engSeen.add(existing.text)) engOut.add(existing)
             }
             val finalEng = engOut.take(limit).toMutableList()
             annotateMandarinCandidateWuReadingsLocked(finalEng)
@@ -5726,8 +6184,18 @@ class NaviLexiconEngine(
             }
         }
 
+        val shouldBlockMdFuzzyForEnglishPrefix = englishOutcome == null &&
+            touchSamples.isEmpty() &&
+            hasUnambiguousEnglishPrefixLocked(
+                parsed = p,
+                wuTokens = wuSegForMdEnglish.tokens,
+                mandarinTokens = tokens,
+                literalExactTopScore = if (allComplete) literalExactTopScore else 0,
+                hasSharpTouch = hasSharpTouch
+            )
+
         var didPromoteLattice = false
-        if (n in 2..24) {
+        if (!shouldBlockMdFuzzyForEnglishPrefix && n in 2..24) {
             val latticeOutcome = evaluateMandarinFuzzyLattice(
                 parsed = p,
                 literalTokens = tokens,
@@ -5785,8 +6253,24 @@ class NaviLexiconEngine(
             }
         }
 
-        if (!shouldPromoteEnglish && englishOutcome != null) {
-            add(englishOutcome.first)
+        if (!shouldPromoteEnglish && englishOutcome != null && seen.add(englishOutcome.first.text)) {
+            val insertIdx = min(out.size, 5)
+            out.add(insertIdx, englishOutcome.first)
+            pinnedHeadCount = max(pinnedHeadCount, min(insertIdx + 1, out.size))
+        }
+        if (!shouldPromoteEnglish && englishOutcome == null) {
+            pinnedHeadCount = appendMixedEnglishPrefixesLocked(
+                parsed = p,
+                wuTokens = wuSegForMdEnglish.tokens,
+                mandarinTokens = tokens,
+                coinedCount = coinedMdParts.size,
+                exactWuTopScore = 0,
+                exactMandarinTopScore = if (allComplete) literalExactTopScore else 0,
+                hasSharpTouch = hasSharpTouch,
+                out = out,
+                seen = seen,
+                pinnedHeadCount = pinnedHeadCount
+            )
         }
 
         if (tokens.size >= 2) {
@@ -5805,9 +6289,17 @@ class NaviLexiconEngine(
         if (activeTokens.size >= 3 && out.firstOrNull()?.matchedInput == fullRaw && out.size > pinnedHeadCount) {
             val head = out.subList(0, pinnedHeadCount).toList()
             val tail = out.subList(pinnedHeadCount, out.size).withIndex().sortedWith { lhs, rhs ->
-                val lenA = lhs.value.text.codePointLen()
-                val lenB = rhs.value.text.codePointLen()
-                if (lenA != lenB) lenB.compareTo(lenA) else lhs.index.compareTo(rhs.index)
+                val lhsFull = lhs.value.matchedInput == fullRaw || lhs.value.isEmoji
+                val rhsFull = rhs.value.matchedInput == fullRaw || rhs.value.isEmoji
+                if (lhsFull != rhsFull) {
+                    return@sortedWith if (lhsFull) -1 else 1
+                }
+                if (!lhsFull) {
+                    val lenA = lhs.value.text.codePointLen()
+                    val lenB = rhs.value.text.codePointLen()
+                    if (lenA != lenB) return@sortedWith lenB.compareTo(lenA)
+                }
+                lhs.index.compareTo(rhs.index)
             }.map { it.value }
             out = ArrayList<Candidate>(head.size + tail.size).apply {
                 addAll(head)
@@ -5817,9 +6309,10 @@ class NaviLexiconEngine(
 
         val finalCandidates = out.take(limit).toMutableList()
         annotateMandarinCandidateWuReadingsLocked(finalCandidates)
-        var resolvedPreedit = formatPreedit(activeTokens, p, seg)
+        val mdPrimaryIsEnglish = finalCandidates.firstOrNull()?.kind == CandidateKind.English
+        var resolvedPreedit = if (mdPrimaryIsEnglish) whole else formatPreedit(activeTokens, p, seg)
         val top = finalCandidates.firstOrNull()
-        if (p.apostropheCounts.isEmpty() && top != null &&
+        if (!mdPrimaryIsEnglish && p.apostropheCounts.isEmpty() && top != null &&
             top.kind == CandidateKind.Mandarin && !top.isEmoji && top.reading.isNotEmpty() &&
             top.reading.replace(" ", "") == whole
         ) {
@@ -6158,7 +6651,7 @@ class NaviLexiconEngine(
         }
     }
 
-    private fun resolvePreferredFunctionWords(word: String, opts: EngineOptions): String {
+    internal fun resolvePreferredFunctionWords(word: String, opts: EngineOptions): String {
         val prefs = opts.effectivePreferredVariants
         fun pref(tag: String, fallback: String): String =
             prefs[tag] ?: defaultWritingByTag[tag] ?: fallback
@@ -6296,11 +6789,187 @@ class NaviLexiconEngine(
             else -> 0
         }
 
+        private fun applyUserEnglishCasing(canonical: String, isAllCaps: Boolean, isTitleCase: Boolean): String {
+            if (isAllCaps) return canonical.uppercase()
+            if (isTitleCase) {
+                val hasInternalUpper = canonical.drop(1).any { it.isUpperCase() }
+                if (hasInternalUpper || canonical.firstOrNull()?.isUpperCase() == true) {
+                    return canonical
+                }
+                val first = canonical.firstOrNull() ?: return canonical
+                return first.uppercaseChar() + canonical.drop(1)
+            }
+            return canonical
+        }
+
         private val canonicalSpecialEnglishKeys: Set<String> = setOf(
-            "ok", "ios", "ipad", "iphone", "macos", "watchos", "visionos",
-            "ai", "api", "wifi", "usb", "pdf", "url", "http", "https", "gps",
-            "tv", "pc", "mac", "github", "xcode", "wechat", "google", "navi",
-            "app", "email", "swift", "python"
+            "ok", "ios", "ipad", "iphone", "ipod", "imac", "mac", "macbook", "macos", "ipados", "watchos", "tvos", "visionos",
+            "airpods", "airdrop", "airplay", "airtag", "icloud", "facetime", "imessage", "appstore", "testflight", "carplay", "magsafe", "siri", "safari",
+            "ai", "agi", "llm", "llms", "nlp", "gpt", "chatgpt", "openai", "claude", "gemini", "deepseek", "copilot",
+            "api", "apis", "sdk", "ide", "cli", "json", "yaml", "toml", "xml", "csv", "tsv", "html", "css", "sql", "sqlite", "mysql",
+            "wifi", "bluetooth", "nfc", "usb", "typec", "hdmi", "pdf", "url", "uri", "http", "https", "ssh", "ssl", "tls", "dns", "vpn", "gps",
+            "cpu", "gpu", "npu", "ssd", "hdd", "oled", "lcd", "hdr", "fps", "rgb",
+            "gif", "jpg", "jpeg", "png", "svg", "mp3", "mp4", "apk", "dmg", "exe",
+            "tv", "pc", "github", "gitlab", "xcode", "vscode", "docker", "linux", "windows", "android",
+            "wechat", "alipay", "google", "gmail", "youtube", "chrome", "microsoft", "amazon", "instagram", "whatsapp", "tiktok", "reddit", "discord", "telegram", "spotify", "netflix",
+            "adhd", "ocd", "ptsd", "asd", "bpd", "mbti", "intj", "intp", "entj", "entp", "infj", "infp", "enfj", "enfp",
+            "icu", "dna", "rna", "mri", "cpr", "bmi", "covid", "hiv", "hpv", "fda", "cdc",
+            "sns", "kol", "koc", "mcn", "vlog", "vlogs", "plog", "ootd", "grwm", "asmr", "bgm", "ost", "bbs", "vip", "svip", "diy", "faq",
+            "lol", "lmao", "rofl", "omg", "wtf", "btw", "idk", "imo", "imho", "tbh", "brb", "afk", "mvp", "npc", "rpg",
+            "asap", "fyi", "tbd", "tba", "tbc", "aka", "rip", "atm", "otp", "pov", "irl", "tldr", "nsfw", "fomo", "yolo",
+            "ppt", "powerpoint", "excel", "keynote", "outlook", "notion", "figma",
+            "kpi", "okr", "roi", "gmv", "dau", "mau", "seo", "ceo", "cfo", "cto", "coo", "cmo", "cio",
+            "b2b", "b2c", "c2c", "o2o", "saas", "crm", "erp", "sop", "nda", "ipo", "gdp", "cpi", "etf", "esg", "mba", "phd", "gpa", "ielts", "toefl",
+            "navi", "app", "apps", "email", "emails", "emoji", "emojis", "podcast", "swift", "swiftui", "python", "javascript", "typescript", "kotlin"
+        )
+
+        private val curatedTwoLetterEnglishKeys: Set<String> = setOf(
+            "ai", "ui", "ux", "hr", "pr", "pm", "qa", "qr", "dm", "tv", "pc", "id", "ip", "vr", "ar", "cv", "mv", "cp", "gg", "pk", "vp"
+        )
+
+        private val alternateEnglishForms: Map<String, List<String>> = mapOf(
+            "its" to listOf("it's"),
+            "ill" to listOf("I'll"),
+            "were" to listOf("we're"),
+            "well" to listOf("we'll"),
+            "id" to listOf("ID", "I'd"),
+            "hes" to listOf("he's"),
+            "shes" to listOf("she's"),
+            "wed" to listOf("we'd"),
+            "hed" to listOf("he'd"),
+            "shed" to listOf("she'd"),
+            "shell" to listOf("she'll"),
+            "hell" to listOf("he'll"),
+            "led" to listOf("LED"),
+            "ram" to listOf("RAM"),
+            "pm" to listOf("PM"),
+            "am" to listOf("AM"),
+            "us" to listOf("US"),
+            "it" to listOf("IT"),
+            "os" to listOf("OS"),
+            "ip" to listOf("IP"),
+            "up" to listOf("UP"),
+            "apple" to listOf("Apple"),
+            "python" to listOf("Python")
+        )
+
+        private val commonEnglishTypos: Map<String, String> = mapOf(
+            "teh" to "the", "adn" to "and", "taht" to "that", "tihs" to "this", "waht" to "what",
+            "wiht" to "with", "ahve" to "have", "fro" to "for", "jsut" to "just", "firts" to "first",
+            "recieve" to "receive", "definately" to "definitely", "seperate" to "separate",
+            "occured" to "occurred", "untill" to "until", "wich" to "which", "thier" to "their",
+            "becuase" to "because", "beacuse" to "because", "adress" to "address", "wierd" to "weird",
+            "freind" to "friend", "tommorow" to "tomorrow", "tomorow" to "tomorrow",
+            "goverment" to "government", "enviroment" to "environment", "accomodate" to "accommodate",
+            "neccessary" to "necessary", "truely" to "truly", "impatiant" to "impatient",
+            "iphnoe" to "iPhone", "adhhd" to "ADHD", "chatgtp" to "ChatGPT", "javascrpit" to "JavaScript"
+        )
+
+        private val topSingleLetterEnglishWords: Map<Char, List<String>> = mapOf(
+            'a' to listOf("a", "and", "are", "about", "all", "as"),
+            'b' to listOf("be", "but", "by", "back", "been", "best"),
+            'c' to listOf("can", "can't", "could", "check", "call"),
+            'd' to listOf("do", "don't", "did", "didn't", "day"),
+            'e' to listOf("email", "even", "every", "each", "end"),
+            'f' to listOf("for", "from", "first", "find", "free"),
+            'g' to listOf("good", "get", "going", "great", "go"),
+            'h' to listOf("have", "how", "he", "here", "hello"),
+            'i' to listOf("I", "in", "is", "it", "I'm", "if"),
+            'j' to listOf("just", "job", "join", "JSON", "July"),
+            'k' to listOf("know", "keep", "key", "kind", "KPI"),
+            'l' to listOf("like", "let", "let's", "look", "love"),
+            'm' to listOf("me", "my", "more", "make", "much"),
+            'n' to listOf("not", "no", "new", "now", "need"),
+            'o' to listOf("of", "on", "or", "OK", "out", "one"),
+            'p' to listOf("please", "people", "part", "place", "PPT"),
+            'q' to listOf("question", "quick", "quite", "QA", "QR"),
+            'r' to listOf("right", "really", "read", "run", "ROI"),
+            's' to listOf("so", "see", "some", "should", "SNS"),
+            't' to listOf("the", "to", "this", "that", "thanks"),
+            'u' to listOf("up", "use", "us", "until", "UI"),
+            'v' to listOf("very", "view", "version", "video", "VIP"),
+            'w' to listOf("with", "we", "what", "will", "would"),
+            'x' to listOf("Xcode", "XML", "Xbox", "XR"),
+            'y' to listOf("you", "your", "you're", "yes", "year"),
+            'z' to listOf("Zoom", "zero", "zone", "ZIP")
+        )
+
+        private val englishNextWordMap: Map<String, List<String>> = mapOf(
+            "i" to listOf("am", "have", "think", "don't", "can", "will", "want", "need"),
+            "i'm" to listOf("going", "not", "so", "sorry", "sure", "in", "here", "happy"),
+            "i've" to listOf("been", "got", "seen", "had", "never"),
+            "i'll" to listOf("be", "let", "check", "send", "see", "take"),
+            "i'd" to listOf("like", "love", "prefer", "say", "rather"),
+            "you" to listOf("are", "can", "have", "know", "want", "need"),
+            "you're" to listOf("welcome", "right", "going", "so", "not"),
+            "we" to listOf("are", "can", "have", "will", "need", "should"),
+            "we're" to listOf("going", "not", "here", "looking", "ready"),
+            "they" to listOf("are", "have", "can", "will", "were"),
+            "he" to listOf("is", "was", "has", "can", "said"),
+            "she" to listOf("is", "was", "has", "can", "said"),
+            "it" to listOf("is", "was", "will", "works", "looks", "can"),
+            "it's" to listOf("a", "not", "been", "great", "good", "OK"),
+            "that's" to listOf("great", "right", "why", "good", "fine", "true"),
+            "what's" to listOf("up", "going", "new", "your", "the"),
+            "let's" to listOf("go", "see", "get", "make", "talk", "try"),
+            "let" to listOf("me", "us", "it", "them"),
+            "don't" to listOf("know", "worry", "have", "think", "want", "forget"),
+            "can't" to listOf("wait", "find", "believe", "see", "make"),
+            "didn't" to listOf("know", "get", "have", "see", "mean"),
+            "doesn't" to listOf("work", "matter", "have", "make", "seem"),
+            "thank" to listOf("you", "goodness", "God"),
+            "thanks" to listOf("for", "again", "a", "so"),
+            "good" to listOf("morning", "night", "luck", "idea", "afternoon", "job"),
+            "happy" to listOf("birthday", "new", "to", "for", "weekend"),
+            "looking" to listOf("forward", "for", "at", "good", "into"),
+            "forward" to listOf("to"),
+            "see" to listOf("you", "if", "what", "the", "soon"),
+            "can" to listOf("you", "I", "we", "be", "help"),
+            "could" to listOf("you", "be", "have", "please"),
+            "would" to listOf("you", "like", "be", "love"),
+            "should" to listOf("be", "have", "we", "I"),
+            "will" to listOf("be", "have", "do", "let", "get"),
+            "how" to listOf("are", "about", "much", "many", "to", "is"),
+            "what" to listOf("is", "are", "about", "time", "do", "if"),
+            "when" to listOf("you", "I", "is", "are", "it"),
+            "where" to listOf("are", "is", "to", "can", "you"),
+            "why" to listOf("not", "is", "are", "did", "don't"),
+            "nice" to listOf("to", "work", "day", "job", "one"),
+            "sorry" to listOf("for", "about", "to", "I"),
+            "please" to listOf("let", "check", "find", "send", "help"),
+            "make" to listOf("sure", "sense", "it", "a"),
+            "take" to listOf("care", "a", "it", "time", "out"),
+            "feel" to listOf("free", "like", "better", "good"),
+            "talk" to listOf("to", "soon", "later", "about"),
+            "best" to listOf("regards", "wishes", "way", "of"),
+            "kind" to listOf("regards", "of"),
+            "no" to listOf("problem", "worries", "way", "longer", "idea"),
+            "not" to listOf("sure", "yet", "only", "working", "bad"),
+            "so" to listOf("much", "good", "far", "sorry", "many"),
+            "too" to listOf("much", "many", "late", "bad"),
+            "very" to listOf("much", "good", "nice", "well", "important"),
+            "a" to listOf("lot", "few", "little", "bit", "new", "good"),
+            "of" to listOf("the", "course", "this", "my", "all"),
+            "in" to listOf("the", "a", "my", "this", "addition", "order"),
+            "on" to listOf("the", "my", "time", "this", "a"),
+            "to" to listOf("the", "be", "do", "get", "make", "see", "go"),
+            "for" to listOf("the", "your", "you", "me", "a", "example"),
+            "at" to listOf("the", "least", "all", "home", "work", "first"),
+            "by" to listOf("the", "now", "default", "way"),
+            "as" to listOf("well", "soon", "a", "possible", "usual"),
+            "with" to listOf("the", "you", "my", "a", "this"),
+            "from" to listOf("the", "my", "now", "here"),
+            "about" to listOf("the", "it", "this", "to", "that"),
+            "have" to listOf("a", "to", "been", "any", "fun"),
+            "has" to listOf("been", "a", "to", "no"),
+            "is" to listOf("a", "the", "not", "it", "still", "good"),
+            "are" to listOf("you", "not", "the", "still", "going"),
+            "was" to listOf("a", "not", "the", "very", "so"),
+            "social" to listOf("media", "network"),
+            "artificial" to listOf("intelligence"),
+            "machine" to listOf("learning"),
+            "open" to listOf("source", "up", "the"),
+            "user" to listOf("interface", "experience")
         )
 
         private val extraGrammarClusterWords: Set<String> = setOf(
@@ -6374,6 +7043,8 @@ class NaviLexiconEngine(
             "近", "遠", "長", "短", "高", "低", "胖", "瘦", "新", "舊", "香", "鮮", "甜", "鹹",
             "辣", "苦", "酸", "難", "對", "錯", "忙", "空", "累", "餓", "飽", "亮", "暗", "重", "輕",
             "髒", "亂", "臭", "美", "帥", "醜", "壞", "差", "棒", "傻", "呆", "笨", "蠢", "懶", "煩",
+            "軟", "硬", "爛", "熟", "焦", "酥", "嫩", "淡", "濃", "厚", "薄", "闊", "寬", "狹", "窄",
+            "深", "淺", "粗", "細", "直", "彎", "平", "穩", "準", "齊", "緊", "鬆", "響", "活", "像", "清", "明", "白",
             "乾淨", "清爽", "適意", "寫意", "舒服", "結棍", "靈光", "聰明", "漂亮", "可愛", "客氣",
             "開心", "快活", "高興", "光火", "生氣", "討厭", "觸氣", "懶惰", "懶樸", "無聊", "厭氣",
             "厲害", "熱鬧", "鬧猛", "害羞", "倒霉", "小氣", "過分", "離譜", "麻煩", "重要", "奇怪",
@@ -6383,12 +7054,75 @@ class NaviLexiconEngine(
         private val pureAdverbsIncompatibleWithDegree: Set<String> = setOf(
             "更", "再", "又", "也", "都", "儕", "才", "就", "只", "剛", "偏", "卻"
         )
-        private val complementTakingVerbs: Set<String> = setOf(
-            "講", "說", "做", "燒", "汏", "洗", "寫", "看", "走", "跑", "喫", "吃", "睏", "睡",
-            "記", "拿", "抓", "擺", "囥", "關", "開", "穿", "買", "賣", "學", "考", "拍", "唱",
-            "打", "罵", "笑", "哭", "氣", "嚇", "餓", "凍", "熱", "累", "忘", "忘記", "曉", "懂"
+        private val nonProgressivePredicates: Set<String> = setOf(
+            "是", "有", "好", "要", "會", "能", "可以", "勿", "弗", "不", "覅", "不要", "嘸沒", "沒有",
+            "曉得", "知道", "認得", "認識", "歡喜", "喜歡", "愛", "怕", "恨", "信", "相信", "老", "很", "也", "都"
+        )
+        internal val complementTakingVerbs: Set<String> = setOf(
+            "講", "說", "話", "做", "幹", "辦", "燒", "煮", "炒", "烤", "蒸", "炸", "汏", "洗", "揩",
+            "寫", "讀", "念", "看", "望", "張", "聽", "聞", "摸", "走", "跑", "飛", "跳", "爬", "游", "騎", "逃",
+            "喫", "吃", "喝", "咬", "嚼", "吞", "咽", "睏", "睡", "躺", "坐", "立", "站", "蹲", "登", "住", "靠",
+            "記", "拿", "抓", "拎", "搬", "抬", "扛", "拉", "推", "擺", "囥", "放", "裝", "塞", "掛", "貼", "縛", "綁",
+            "關", "開", "穿", "戴", "買", "賣", "學", "考", "教", "問", "答", "對", "算", "畫", "拍", "唱", "演",
+            "打", "罵", "笑", "哭", "叫", "喊", "氣", "嚇", "餓", "凍", "熱", "累", "痛", "癢", "急", "忙",
+            "忘", "忘記", "曉", "懂", "認", "尋", "找", "想", "猜", "信", "合", "談", "聊", "玩", "白相",
+            "來", "去", "進", "出", "上", "下", "過", "轉", "回", "用", "養", "請", "配", "比", "跟", "經",
+            "受", "忍", "撐", "擋", "改", "修", "醫", "治", "救", "管", "賺", "花", "借", "還", "付", "揀", "選",
+            "變", "長", "生", "死", "殺", "贏", "輸"
+        )
+        private val complementTakingMultiCharPredicates: Set<String> = setOf(
+            "歡喜", "喜歡", "開心", "快活", "高興", "適意", "寫意", "舒服", "難過", "傷心", "光火", "生氣",
+            "齷齪", "邋遢", "喫力", "便當", "方便", "白相", "忘記", "打扮", "收拾", "整理", "準備",
+            "表現", "發揮", "解釋", "介紹", "照顧", "保護", "控制", "處理", "解決", "配合", "合作",
+            "比賽", "練習", "複習", "學習", "工作", "生活", "休息", "鍛煉", "運動"
+        )
+        private val postDeResultativeComplements: Set<String> = setOf(
+            "落", "起", "動", "見", "懂", "着", "著", "到", "出", "開", "下", "進", "上", "過", "來",
+            "牢", "脫", "光", "完", "消", "及", "住", "成", "通", "掉", "醒", "飽", "穿", "透", "破", "化", "慣", "煞", "死",
+            "出來", "出去", "進來", "進去", "下來", "下去", "上來", "上去", "起來", "過來", "過去", "轉來", "轉去", "攏來",
+            "要命", "要死", "弗了", "勿了", "不了", "弗得了", "勿得了", "不得了", "一塌糊塗", "邪氣", "交關"
+        )
+        private val corePotentialComplementMarkers: Set<String> = setOf(
+            "落", "起", "動", "見", "懂", "着", "著", "消", "及", "牢", "住", "成", "通", "掉", "醒", "透", "破", "慣"
+        )
+        private val directionalVerbsTakingDeQu: Set<String> = setOf(
+            "過", "下", "出", "進", "上", "回", "轉", "開"
+        )
+        private val motionSpeedVerbs: Set<String> = setOf(
+            "走", "跑", "飛", "跳", "爬", "游", "騎", "開", "逃"
+        )
+        private val nonFinalPureDegreeAdverbs: Set<String> = setOf(
+            "蠻", "忒", "頂", "太", "挺", "非常", "過於"
         )
         private val complementMarkers: Set<String> = setOf("得", "脫", "煞", "牢", "着", "好")
+
+        internal fun isComplementTakingPredicate(text: String): Boolean {
+            if (text.isEmpty() || text.endsWith("得")) return false
+            if (text.codePointLen() == 1) {
+                return complementTakingVerbs.contains(text) ||
+                    (qualitativeAdjectives.contains(text) && text != "老")
+            }
+            return complementTakingVerbs.contains(text) || complementTakingMultiCharPredicates.contains(text)
+        }
+
+        private fun isValidPostDeComplement(curr: Entry, headPredicate: String?, isEnd: Boolean): Boolean {
+            if (curr.fwTag == "{ku}") return true
+            if (!isEnd && (curr.fwTag == "{veq}" || curr.text == "弗" || curr.text == "勿" || curr.text == "不")) {
+                return true
+            }
+            if (isGrammaticalFunctionTag(curr.fwTag)) return false
+            if (curr.text == "了") return curr.reading == "liau"
+            if (curr.text == "去") {
+                return headPredicate != null && directionalVerbsTakingDeQu.contains(headPredicate)
+            }
+            if (postDeResultativeComplements.contains(curr.text) || qualitativeAdjectives.contains(curr.text)) {
+                return true
+            }
+            if (!isEnd && pureDegreeAdverbs.contains(curr.text)) {
+                return true
+            }
+            return false
+        }
         private val sentenceInitialConjunctives: Set<String> = setOf(
             "如果", "假使", "其實", "因爲", "所以", "但是", "不過", "可是", "雖然", "既然", "原來", "難怪", "怪弗得", "怪勿得", "乃末"
         )
@@ -6881,8 +7615,8 @@ class NaviLexiconEngine(
 
 /** 繁→簡最長匹配轉換（Unicode Code Point 安全版本，防止 CJK 擴展區漢字代理對截斷）。 */
 class ChineseConverter(
-    private val table: Map<String, String>,
-    private val invariant: Set<String>
+    internal val table: Map<String, String>,
+    internal val invariant: Set<String>
 ) {
     private val maxLength: Int = table.keys.maxOfOrNull { it.codePointLen() } ?: 1
 

@@ -45,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -414,8 +415,28 @@ private fun SkinMiniatureSwatch(
     isDark: Boolean
 ) {
     val swatchTheme = NaviKeyboardTheme.forSkin(skin = skin, isDark = isDark)
-    Column(
-        modifier = Modifier
+    val isHanukkah = skin == KeyboardSkinID.HANUKKAH
+    val outerModifier = if (isHanukkah) {
+        Modifier
+            .size(width = 72.dp, height = 50.dp)
+            .background(color = swatchTheme.keyboardBackground, shape = RoundedCornerShape(10.dp))
+            .background(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0xFFF2C247).copy(alpha = if (isDark) 0.22f else 0.16f),
+                        Color.Transparent
+                    )
+                ),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .border(
+                width = 0.85.dp,
+                color = swatchTheme.capsuleBorderColor,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .padding(5.dp)
+    } else {
+        Modifier
             .size(width = 72.dp, height = 50.dp)
             .background(color = swatchTheme.keyboardBackground, shape = RoundedCornerShape(10.dp))
             .border(
@@ -423,7 +444,10 @@ private fun SkinMiniatureSwatch(
                 color = Color.Black.copy(alpha = if (isDark) 0.35f else 0.12f),
                 shape = RoundedCornerShape(10.dp)
             )
-            .padding(5.dp),
+            .padding(5.dp)
+    }
+    Column(
+        modifier = outerModifier,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
@@ -433,12 +457,17 @@ private fun SkinMiniatureSwatch(
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             repeat(3) {
+                val rimMod = if (isHanukkah && swatchTheme.neonRimColors.size >= 2) {
+                    Modifier.border(0.75.dp, Brush.linearGradient(swatchTheme.neonRimColors), RoundedCornerShape(4.dp))
+                } else {
+                    Modifier.border(0.6.dp, swatchTheme.keyBorderColor, RoundedCornerShape(4.dp))
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxSize()
                         .background(swatchTheme.characterKeyFill, RoundedCornerShape(4.dp))
-                        .border(0.6.dp, swatchTheme.keyBorderColor, RoundedCornerShape(4.dp))
+                        .then(rimMod)
                 )
             }
         }
@@ -453,18 +482,41 @@ private fun SkinMiniatureSwatch(
                     .weight(0.9f)
                     .fillMaxSize()
                     .background(swatchTheme.functionKeyFill, RoundedCornerShape(4.dp))
+                    .then(
+                        if (isHanukkah && swatchTheme.neonRimColors.size >= 2) {
+                            Modifier.border(0.7.dp, Brush.linearGradient(swatchTheme.neonRimColors), RoundedCornerShape(4.dp))
+                        } else {
+                            Modifier
+                        }
+                    )
             )
             Box(
                 modifier = Modifier
                     .weight(1.4f)
                     .fillMaxSize()
                     .background(swatchTheme.characterKeyFill, RoundedCornerShape(4.dp))
+                    .then(
+                        if (isHanukkah && swatchTheme.neonRimColors.size >= 2) {
+                            Modifier.border(0.7.dp, Brush.linearGradient(swatchTheme.neonRimColors), RoundedCornerShape(4.dp))
+                        } else {
+                            Modifier
+                        }
+                    )
             )
             Box(
                 modifier = Modifier
                     .weight(1.1f)
                     .fillMaxSize()
-                    .background(swatchTheme.prominentReturnKeyFill, RoundedCornerShape(4.dp))
+                    .then(
+                        if (isHanukkah && swatchTheme.prominentReturnGradientColors.size >= 2) {
+                            Modifier
+                                .background(Brush.verticalGradient(swatchTheme.prominentReturnGradientColors), RoundedCornerShape(4.dp))
+                                .padding(1.2.dp)
+                                .border(0.65.dp, Color(0xFFFFECB3).copy(alpha = 0.68f), RoundedCornerShape(3.dp))
+                        } else {
+                            Modifier.background(swatchTheme.prominentReturnKeyFill, RoundedCornerShape(4.dp))
+                        }
+                    )
             )
         }
     }

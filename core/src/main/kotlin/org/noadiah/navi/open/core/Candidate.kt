@@ -192,6 +192,12 @@ interface InputEngine {
     /** 將繁體底本轉為引擎當前設定的輸出字形（繁體或簡體）。 */
     fun convertToActiveScript(traditionalText: String): String = traditionalText
 
+    /** 純英文模式（`ABC`）的即時前綴補全、大小寫／縮寫／縮略詞修正與輕量拼寫容錯查詢。 */
+    fun englishCompletions(input: String, limit: Int = 16): List<Candidate> = emptyList()
+
+    /** 純英文模式（`ABC`）在單詞完成或按下空白鍵後的輕量下詞預測。 */
+    fun englishNextWordPredictions(previousWord: String, limit: Int = 8): List<Candidate> = emptyList()
+
     fun preeditDisplay(input: String): String = input
 
     fun fastPreeditDisplay(input: String): String = preeditDisplay(input)

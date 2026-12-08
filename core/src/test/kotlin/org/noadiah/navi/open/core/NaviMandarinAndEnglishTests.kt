@@ -562,4 +562,160 @@ class NaviMandarinAndEnglishTests {
         assertTrue(entries.any { it.text == "白相地鐵" && !it.inputKey.startsWith("md:") })
         assertTrue(entries.any { it.text == "藍棉" && it.inputKey == "md:lanmian" })
     }
+
+    @Test
+    fun englishExpandedLexiconMixedPrefixCompletionAndT9Collisions() {
+        val wuEngine = makeEngine(EngineOptions(allowsMandarinPinyin = true, isMandarinMode = false))
+        val mdEngine = makeEngine(EngineOptions(isMandarinMode = true, showWuReadingInMandarin = true))
+
+        // 1. 擴展詞庫常見現代縮略詞與專有名詞（雙模皆可識別且大小寫規範）
+        val expectedExact = mapOf(
+            "adhd" to "ADHD",
+            "sns" to "SNS",
+            "mbti" to "MBTI",
+            "chatgpt" to "ChatGPT",
+            "javascript" to "JavaScript",
+            "airpods" to "AirPods",
+            "macbook" to "MacBook"
+        )
+        for ((input, expected) in expectedExact) {
+            val wuHits = wuEngine.candidates(input, limit = 16).filter { it.kind == CandidateKind.English }.map { it.text }
+            val mdHits = mdEngine.candidates(input, limit = 16).filter { it.kind == CandidateKind.English }.map { it.text }
+            assertTrue(wuHits.contains(expected), "Wu exact English missing $expected for $input, got $wuHits")
+            assertTrue(mdHits.contains(expected), "Mandarin exact English missing $expected for $input, got $mdHits")
+        }
+
+        // 2. 混輸英文前綴補全（包含較長英文前綴與高頻縮寫）
+        val prefixCases = mapOf(
+            "javas" to "JavaScript",
+            "bluet" to "Bluetooth",
+            "airp" to "AirPods",
+            "macb" to "MacBook",
+            "chatg" to "ChatGPT",
+            "typesc" to "TypeScript",
+            "adh" to "ADHD",
+            "faq" to "FAQ",
+            "ui" to "UI",
+            "app" to "app"
+        )
+        for ((input, expected) in prefixCases) {
+            val wuTexts = wuEngine.candidates(input, limit = 16).map { it.text }
+            val mdTexts = mdEngine.candidates(input, limit = 16).map { it.text }
+            assertTrue(wuTexts.contains(expected), "Wu mixed prefix missing $expected for $input, got $wuTexts")
+            assertTrue(mdTexts.contains(expected), "Mandarin mixed prefix missing $expected for $input, got $mdTexts")
+        }
+
+        // 3. T9 碰撞修復：即使已有完整多字吳語／普通話詞命中，仍應保留高頻英語詞
+        val t9Cases = mapOf(
+            "798466" to "python",
+            "2343" to "ADHD",
+            "6284" to "MBTI",
+            "2428478" to "ChatGPT"
+        )
+        val t9Wu = makeEngine(EngineOptions(isMandarinMode = false, letterLayout = LetterLayout.T9))
+        val t9Md = makeEngine(EngineOptions(isMandarinMode = true, letterLayout = LetterLayout.T9))
+        for ((digits, expected) in t9Cases) {
+            val wuTexts = t9Wu.candidates(digits, limit = 12).map { it.text }
+            val mdTexts = t9Md.candidates(digits, limit = 12).map { it.text }
+            assertTrue(wuTexts.contains(expected), "T9 Wu missing $expected for $digits, got $wuTexts")
+            assertTrue(mdTexts.contains(expected), "T9 Mandarin missing $expected for $digits, got $mdTexts")
+        }
+    }
+
+    @Test
+    fun abcPureEnglishModeSupportsCompletionConservativeSpaceContractionsAndNextWord() {
+        val store = NaviSettingsStore.defaults
+        val hadScript = store.hasKey(NaviSettingsKey.script)
+        val prevScript = store.getString(NaviSettingsKey.script)
+        try {
+            if (hadScript) {
+                store.setString(NaviSettingsKey.script, ScriptOutput.TRADITIONAL.rawValue)
+            }
+            val engine = makeEngine(EngineOptions(script = ScriptOutput.TRADITIONAL))
+            val out = BufferTextOutput()
+            val session = InputSession(engine = engine, output = out)
+            val controller = KeyboardController(session = session)
+
+            // 切至繁體 -> 簡體 -> English (ABC)
+            controller.toggleScript()
+            controller.toggleScript()
+            assertTrue(controller.englishMode)
+            assertEquals("ABC", controller.spaceModeBadgeText)
+
+            // 1. 實時補全、選詞替換與下一詞預測
+            "javas".forEach { controller.handle(KeyAction.CharacterKey(it.toString())) }
+            assertTrue(controller.englishCandidates.any { it.text == "JavaScript" })
+            val jsCandidate = controller.englishCandidates.first { it.text == "JavaScript" }
+            controller.select(jsCandidate)
+            assertEquals("JavaScript", out.text)
+
+            // 選詞後點擊下一詞預測應自動補前置空格
+            if (controller.englishCandidates.isNotEmpty()) {
+                val next = controller.englishCandidates.first()
+                controller.select(next)
+                assertEquals("JavaScript ${next.text}", out.text)
+            }
+
+            // 2. 常見縮寫修正（im -> I'm、dont -> don't）與退格刷新
+            out.text = ""
+            controller.resetEnglishTypingState()
+            "im".forEach { controller.handle(KeyAction.CharacterKey(it.toString())) }
+            assertTrue(controller.englishCandidates.any { it.text == "I'm" }, "Got ${controller.englishCandidates.map { it.text }}")
+
+            // 保守空格策略：按空白鍵直接保留字面 "im " 並觸發 next-word 預測，不強改
+            assertFalse(controller.beginSpacePress(timeMs = 100L))
+            controller.endSpacePress()
+            assertEquals("im ", out.text)
+
+            // dont -> don't + 相鄰換位／常見拼寫容錯 (iphnoe -> iPhone, recieve -> receive)
+            out.text = ""
+            controller.resetEnglishTypingState()
+            "dont".forEach { controller.handle(KeyAction.CharacterKey(it.toString())) }
+            assertTrue(controller.englishCandidates.any { it.text == "don't" }, "Got ${controller.englishCandidates.map { it.text }}")
+
+            out.text = ""
+            controller.resetEnglishTypingState()
+            "iphnoe".forEach { controller.handle(KeyAction.CharacterKey(it.toString())) }
+            assertTrue(controller.englishCandidates.any { it.text == "iPhone" }, "Got ${controller.englishCandidates.map { it.text }}")
+
+            // 輸入非單字標點立即清空純英文補全欄
+            controller.handle(KeyAction.CharacterKey("!"))
+            assertTrue(controller.englishCandidates.isEmpty())
+        } finally {
+            if (hadScript && prevScript != null) {
+                store.setString(NaviSettingsKey.script, prevScript)
+            } else {
+                store.remove(NaviSettingsKey.script)
+            }
+        }
+    }
+
+    @Test
+    fun persistsMandarinModeWritesAndRestoresSetting() {
+        val store = NaviSettingsStore.defaults
+        val savedBefore = store.hasKey(NaviSettingsKey.mandarinMode)
+        val prevVal = store.getBoolean(NaviSettingsKey.mandarinMode, false)
+        try {
+            store.setBoolean(NaviSettingsKey.mandarinMode, false)
+            val controller = KeyboardController(session = InputSession(engine = makeEngine(), output = BufferTextOutput()))
+            controller.persistsMandarinMode = true
+            assertFalse(controller.isMandarinMode)
+
+            controller.toggleMandarinMode()
+            assertTrue(controller.isMandarinMode)
+            assertTrue(store.getBoolean(NaviSettingsKey.mandarinMode, false))
+
+            controller.applyStoredMandarinMode(false)
+            assertFalse(controller.isMandarinMode)
+
+            controller.applyStoredMandarinMode(true)
+            assertTrue(controller.isMandarinMode)
+        } finally {
+            if (savedBefore) {
+                store.setBoolean(NaviSettingsKey.mandarinMode, prevVal)
+            } else {
+                store.remove(NaviSettingsKey.mandarinMode)
+            }
+        }
+    }
 }

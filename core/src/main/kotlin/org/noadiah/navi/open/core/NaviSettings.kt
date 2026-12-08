@@ -733,8 +733,9 @@ object NaviSettingsKey {
     const val onboardingCompletedVersion = "navi.onboardingCompletedVersion"
     const val currentOnboardingVersion = 2
     const val romanizationIntroCompletedVersion = "navi.romanizationIntroCompletedVersion"
-    const val currentRomanizationIntroVersion = 2
+    const val currentRomanizationIntroVersion = 3
     const val scheme = "navi.scheme"
+    const val mandarinMode = "navi.mandarin.mode"
     const val mandarinPinyin = "navi.mandarinPinyin"
     const val mandarinShowWuReading = "navi.mandarin.showWuReading"
     const val inlinePreedit = "navi.inlinePreedit"
@@ -780,6 +781,14 @@ object NaviSettingsKey {
     const val accentLabialVW = "navi.accent.labial_v_w"
     const val domainRemoteBaseURL = "navi.domain.remoteBaseURL"
 
+    // 端側增強語音輸入設定鍵（開源版僅使用本地離線 Qwen3-ASR-0.6B 模型）
+    const val voiceInputEnabled = "navi.voice.enabled"
+    const val openVoiceSettingsRequested = "navi.voice.openSettingsRequested"
+    const val voiceTouchRadiusThreshold = "navi.voice.touchRadiusThreshold"
+    const val voiceHoldDelayMs = "navi.voice.holdDelayMs"
+    const val voiceRemoteModelBaseURL = "navi.voice.remoteModelBaseURL"
+    const val voiceModelInstalledFlag = "navi.voice.modelInstalled"
+
     // 打字記憶、剪貼簿與雲端備份設定鍵
     const val userMemoryCounter = "navi.userMemory.counter"
     const val clipboardCounter = "navi.clipboard.counter"
@@ -794,6 +803,7 @@ object NaviSettingsKey {
     const val APP_SCRIPT = appScript
     const val APP_ICON = appIcon
     const val SCHEME = scheme
+    const val MANDARIN_MODE = mandarinMode
     const val MANDARIN_PINYIN = mandarinPinyin
     const val MANDARIN_SHOW_WU_READING = mandarinShowWuReading
     const val INLINE_PREEDIT = inlinePreedit
@@ -840,6 +850,12 @@ object NaviSettingsKey {
     const val ACCENT_YU_Y = accentYuY
     const val ACCENT_LABIAL_V_W = accentLabialVW
     const val DOMAIN_REMOTE_BASE_URL = domainRemoteBaseURL
+    const val VOICE_INPUT_ENABLED = voiceInputEnabled
+    const val OPEN_VOICE_SETTINGS_REQUESTED = openVoiceSettingsRequested
+    const val VOICE_TOUCH_RADIUS_THRESHOLD = voiceTouchRadiusThreshold
+    const val VOICE_HOLD_DELAY_MS = voiceHoldDelayMs
+    const val VOICE_REMOTE_MODEL_BASE_URL = voiceRemoteModelBaseURL
+    const val VOICE_MODEL_INSTALLED_FLAG = voiceModelInstalledFlag
     const val USER_MEMORY_COUNTER = userMemoryCounter
     const val CLIPBOARD_COUNTER = clipboardCounter
     const val CLOUD_AUTO_BACKUP = cloudAutoBackup
@@ -855,4 +871,67 @@ object NaviSettingsStore {
 
     @Volatile
     var appSupportDirectory: File = File(System.getProperty("java.io.tmpdir"), "NaviIME")
+}
+
+enum class OnboardingTypingMode(val rawValue: String) {
+    WU_PINYIN("wuPinyin"),
+    MANDARIN_HAIPAI("mandarinHaipai");
+
+    val id: String get() = rawValue
+
+    val titleKey: String
+        get() = when (this) {
+            WU_PINYIN -> "吳語拼音"
+            MANDARIN_HAIPAI -> "漢語拼音 + 滬普詞彙"
+        }
+
+    val subtitleKey: String
+        get() = when (this) {
+            WU_PINYIN -> "直接用吳語拼音打正宗上海閑話，忘記哪能講个詞也好混打普通話。"
+            MANDARIN_HAIPAI -> "當日常主力拼音鍵盤用，內建滬普詞彙搭上海閑話注音，隨時一鍵切吳語。"
+        }
+
+    companion object {
+        fun current(store: KeyValueStore = NaviSettingsStore.defaults): OnboardingTypingMode =
+            if (store.getBoolean(NaviSettingsKey.mandarinMode, false)) MANDARIN_HAIPAI else WU_PINYIN
+
+        fun apply(
+            mode: OnboardingTypingMode,
+            store: KeyValueStore = NaviSettingsStore.defaults,
+            preserveExistingWuScheme: Boolean = true
+        ) {
+            when (mode) {
+                WU_PINYIN -> {
+                    store.setBoolean(NaviSettingsKey.mandarinMode, false)
+                    if (!preserveExistingWuScheme) {
+                        store.setString(NaviSettingsKey.scheme, RomanizationScheme.WUGNIU.rawValue)
+                    }
+                }
+                MANDARIN_HAIPAI -> {
+                    store.setBoolean(NaviSettingsKey.mandarinMode, true)
+                    store.setString(NaviSettingsKey.scheme, RomanizationScheme.QIAN_NAIRONG.rawValue)
+                    if (!store.hasKey(NaviSettingsKey.mandarinShowWuReading)) {
+                        store.setBoolean(NaviSettingsKey.mandarinShowWuReading, true)
+                    }
+                    if (!store.hasKey(NaviSettingsKey.mandarinPinyin)) {
+                        store.setBoolean(NaviSettingsKey.mandarinPinyin, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 開源版語音識別引擎模式（僅本地端側免費離線模型 Qwen3-ASR-0.6B）。 */
+enum class VoiceRecognitionMode(val rawValue: String) {
+    LOCAL("local");
+
+    val id: String get() = rawValue
+
+    companion object {
+        fun fromRawValue(raw: String?): VoiceRecognitionMode? =
+            entries.firstOrNull { it.rawValue == raw }
+
+        fun effective(store: KeyValueStore = NaviSettingsStore.defaults): VoiceRecognitionMode = LOCAL
+    }
 }

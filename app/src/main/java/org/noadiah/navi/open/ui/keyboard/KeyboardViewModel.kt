@@ -3,6 +3,9 @@ package org.noadiah.navi.open.ui.keyboard
 import android.content.Context
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -11,9 +14,11 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Rect
+import org.noadiah.navi.open.core.ASRObservedUnit
 import org.noadiah.navi.open.core.Candidate
 import org.noadiah.navi.open.core.CandidateDeleteMenuState
 import org.noadiah.navi.open.core.ClipboardHistoryStore
@@ -36,6 +41,7 @@ import org.noadiah.navi.open.core.KeyboardMode
 import org.noadiah.navi.open.core.KeyboardSkinID
 import org.noadiah.navi.open.core.LetterLayout
 import org.noadiah.navi.open.core.LexiconEntry
+import org.noadiah.navi.open.core.NaviI18n
 import org.noadiah.navi.open.core.NaviKeyboardDimensions
 import org.noadiah.navi.open.core.NaviLexiconEngine
 import org.noadiah.navi.open.core.NaviSettingsKey
@@ -47,7 +53,17 @@ import org.noadiah.navi.open.core.ShiftState
 import org.noadiah.navi.open.core.SyllableOption
 import org.noadiah.navi.open.core.T9FlickPopupState
 import org.noadiah.navi.open.core.ToolbarPanel
+import org.noadiah.navi.open.core.VoiceDebugLogger
+import org.noadiah.navi.open.core.VoiceModelManager
+import org.noadiah.navi.open.core.VoiceRecognitionMode
+import org.noadiah.navi.open.core.rescoreASR
 import org.noadiah.navi.open.data.SharedPreferencesKeyValueStore
+import org.noadiah.navi.open.voice.AndroidVoiceEngine
+import org.noadiah.navi.open.voice.VoiceAudioMeter
+import org.noadiah.navi.open.voice.VoiceBigBangState
+import org.noadiah.navi.open.voice.VoiceMirrorSegmentItem
+import org.noadiah.navi.open.voice.VoiceMirrorSession
+import org.noadiah.navi.open.voice.VoiceTriggerMode
 import java.util.Currency
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -272,6 +288,54 @@ class KeyboardViewModel(
     var previewSkinOverride by mutableStateOf<KeyboardSkinID?>(null)
     var previewDarkOverride by mutableStateOf<Boolean?>(null)
 
+    var onOpenVoiceSettings: (() -> Unit)? = null
+
+    var voiceInputEnabled by mutableStateOf(false)
+        private set
+    var voiceRecognitionMode by mutableStateOf(VoiceRecognitionMode.LOCAL)
+        private set
+    var voiceTouchRadiusThresholdDp by mutableFloatStateOf(30f)
+        private set
+    var voiceHoldDelayMs by mutableLongStateOf(330L)
+        private set
+    var voiceBigBangState by mutableStateOf<VoiceBigBangState?>(null)
+        private set
+    var voiceAudioMeter by mutableStateOf(VoiceAudioMeter())
+        private set
+    var voiceMirrorSession by mutableStateOf<VoiceMirrorSession?>(null)
+        private set
+
+    private var voiceContext: Context? = null
+    private var voiceEngine: AndroidVoiceEngine? = null
+    private val voiceMainHandler = Handler(Looper.getMainLooper())
+    private val voiceRescoreExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "navi.voiceRescore").apply { isDaemon = true }
+    }
+    private var pendingVoiceDismissRunnable: Runnable? = null
+
+    val appScript: ScriptOutput
+        get() {
+            stateTick
+            return NaviI18n.currentAppScript()
+        }
+
+    val canTriggerVoiceBigBang: Boolean
+        get() {
+            stateTick
+            val phase = voiceBigBangState?.phase
+            return voiceInputEnabled &&
+                previewSkinOverride == null &&
+                controller.activePanel == null &&
+                controller.mode == KeyboardMode.LETTERS &&
+                !controller.isCandidatePanelExpanded &&
+                !controller.showsKaomoji &&
+                !controller.englishMode &&
+                (phase == null || phase == VoiceBigBangState.Phase.COLLAPSING)
+        }
+
+    val isVoiceBigBangActive: Boolean
+        get() = voiceBigBangState?.isVisible == true
+
     init {
         controller.onStateChanged = {
             stateTick += 1
@@ -325,16 +389,16 @@ class KeyboardViewModel(
         }
 
     private val liveCandidates: List<Candidate>
-        get() = if (controller.showsKaomoji) {
-            KaomojiLibrary.candidates.ifEmpty { KaomojiCatalog.candidates }
-        } else {
-            controller.session.candidates
+        get() = when {
+            controller.showsKaomoji -> KaomojiLibrary.candidates.ifEmpty { KaomojiCatalog.candidates }
+            controller.englishMode -> controller.englishCandidates
+            else -> controller.session.candidates
         }
 
     val candidates: List<Candidate>
         get() {
             stateTick
-            if (controller.showsKaomoji) return liveCandidates
+            if (controller.showsKaomoji || controller.englishMode) return liveCandidates
             return displayedCandidates ?: liveCandidates
         }
 
@@ -926,6 +990,7 @@ class KeyboardViewModel(
         touchSample: KeyTouchSample? = null,
         timeMs: Long = System.currentTimeMillis()
     ): Int {
+        voiceMirrorSession = null
         val token = controller.pressBegan(action, touchSample = touchSample, timeMs = timeMs)
         stateTick += 1
         return token
@@ -1043,11 +1108,13 @@ class KeyboardViewModel(
     }
 
     fun handle(action: KeyAction, touchSample: KeyTouchSample? = null) {
+        voiceMirrorSession = null
         controller.handle(action, touchSample)
         stateTick += 1
     }
 
     fun togglePanel(panel: ToolbarPanel) {
+        voiceMirrorSession = null
         if (panel == ToolbarPanel.CLIPBOARD && controller.activePanel != ToolbarPanel.CLIPBOARD) {
             controller.clipboardStore.syncNow()
         }
@@ -1056,6 +1123,7 @@ class KeyboardViewModel(
     }
 
     fun toggleMandarinMode() {
+        voiceMirrorSession = null
         variantMenu = null
         controller.toggleMandarinMode()
         stateTick += 1
@@ -1069,12 +1137,16 @@ class KeyboardViewModel(
 
     fun handleKeyboardWillDisappear() {
         variantMenu = null
+        voiceMirrorSession = null
+        abortVoiceBigBangImmediately()
         controller.handleKeyboardWillDisappear()
         stateTick += 1
     }
 
     fun resetTransientStateOnHide() {
         variantMenu = null
+        voiceMirrorSession = null
+        abortVoiceBigBangImmediately()
         controller.resetTransientStateOnHide()
         stateTick += 1
     }
@@ -1125,6 +1197,7 @@ class KeyboardViewModel(
     }
 
     fun select(candidate: Candidate) {
+        voiceMirrorSession = null
         controller.select(candidate)
         stateTick += 1
     }
@@ -1135,8 +1208,319 @@ class KeyboardViewModel(
     }
 
     fun toggleScript() {
+        voiceMirrorSession = null
         controller.toggleScript()
         stateTick += 1
+    }
+
+    fun attachVoiceContext(context: Context) {
+        val appCtx = context.applicationContext
+        if (voiceContext === appCtx && voiceEngine != null) return
+        voiceContext = appCtx
+        voiceEngine = AndroidVoiceEngine(appCtx).apply {
+            onRecordingStarted = {
+                val cur = voiceBigBangState
+                if (cur != null && cur.phase == VoiceBigBangState.Phase.ACTIVE) {
+                    voiceBigBangState = cur.copy(
+                        isMicReady = true,
+                        statusText = NaviI18n.text("扗許聽儂講…", appScript)
+                    )
+                }
+            }
+            onAudioMeter = { snap ->
+                voiceAudioMeter = VoiceAudioMeter(
+                    level = snap.level,
+                    low = snap.low,
+                    mid = snap.mid,
+                    high = snap.high
+                )
+            }
+            onPartialTranscript = { fixed, stash ->
+                val cur = voiceBigBangState
+                if (cur != null && (cur.phase == VoiceBigBangState.Phase.ACTIVE || cur.phase == VoiceBigBangState.Phase.RECOGNIZING)) {
+                    val combined = (fixed + stash).trim()
+                    if (combined.isNotEmpty()) {
+                        voiceBigBangState = cur.copy(statusText = combined)
+                    }
+                }
+            }
+            onLoadProgress = { msg ->
+                val cur = voiceBigBangState
+                if (cur != null && cur.phase != VoiceBigBangState.Phase.IDLE) {
+                    voiceBigBangState = cur.copy(statusText = msg)
+                }
+            }
+            onStartFailure = { failure ->
+                val msg = when (failure) {
+                    AndroidVoiceEngine.StartFailure.MicPermissionDenied ->
+                        NaviI18n.text("需要咪克風權限，點我到設定打開", appScript)
+                    AndroidVoiceEngine.StartFailure.MicBusyOrUnavailable ->
+                        NaviI18n.text("咪克風暫時勿可用", appScript)
+                    is AndroidVoiceEngine.StartFailure.WorkerUnavailable ->
+                        failure.message
+                }
+                showVoiceStatusAndDismiss(
+                    text = msg,
+                    requiresSettings = failure == AndroidVoiceEngine.StartFailure.MicPermissionDenied,
+                    dismissDelayMs = 2200L
+                )
+            }
+            onError = { err ->
+                VoiceDebugLogger.log("VOICE-VM", "engine error: $err")
+                showVoiceStatusAndDismiss(
+                    text = err.ifBlank { NaviI18n.text("語音識別失敗", appScript) },
+                    requiresSettings = false,
+                    dismissDelayMs = 1900L
+                )
+            }
+            onFinalUnits = { units ->
+                finalizeVoiceObservedUnits(units)
+            }
+        }
+    }
+
+    var voiceTouchCancelGeneration: Int = 0
+        private set
+
+    fun cancelPendingTouchesForVoiceTrigger() {
+        voiceTouchCancelGeneration += 1
+        variantMenu = null
+        controller.cancelAllPendingPresses()
+        stateTick += 1
+    }
+
+    fun beginVoiceBigBang(originX: Float, originY: Float, triggerMode: VoiceTriggerMode) {
+        cancelPendingVoiceDismiss()
+        controller.cancelAllPendingPresses()
+        variantMenu = null
+        controller.dismissCandidateDeleteMenu()
+        voiceMirrorSession = null
+        if (controller.session.isComposing) {
+            controller.session.space()
+        }
+        controller.dismissPredictions()
+
+        val uiScript = appScript
+        val engine = voiceEngine
+        if (engine == null) {
+            showVoiceStatusAndDismiss(
+                text = NaviI18n.text("語音引擎未就緒", uiScript),
+                requiresSettings = true,
+                dismissDelayMs = 2000L
+            )
+            return
+        }
+        if (!engine.isRecordPermissionGranted()) {
+            voiceBigBangState = VoiceBigBangState(
+                phase = VoiceBigBangState.Phase.ACTIVE,
+                triggerMode = triggerMode,
+                originX = originX,
+                originY = originY,
+                startUptimeMs = SystemClock.uptimeMillis(),
+                statusText = NaviI18n.text("需要咪克風權限，點我到設定打開", uiScript),
+                isMicReady = false,
+                requiresSettingsAction = true
+            )
+            scheduleVoiceAutoDismiss(2600L)
+            controller.feedback.uiTap()
+            return
+        }
+
+        val effectiveMode = VoiceRecognitionMode.effective(NaviSettingsStore.defaults)
+        if (effectiveMode == VoiceRecognitionMode.LOCAL && !VoiceModelManager.isModelReady()) {
+            voiceBigBangState = VoiceBigBangState(
+                phase = VoiceBigBangState.Phase.ACTIVE,
+                triggerMode = triggerMode,
+                originX = originX,
+                originY = originY,
+                startUptimeMs = SystemClock.uptimeMillis(),
+                statusText = NaviI18n.text("還嘸沒下載語音模型，點我到設定下載", uiScript),
+                isMicReady = false,
+                requiresSettingsAction = true
+            )
+            scheduleVoiceAutoDismiss(2600L)
+            controller.feedback.uiTap()
+            return
+        }
+
+        voiceAudioMeter = VoiceAudioMeter()
+        voiceBigBangState = VoiceBigBangState(
+            phase = VoiceBigBangState.Phase.ACTIVE,
+            triggerMode = triggerMode,
+            originX = originX,
+            originY = originY,
+            startUptimeMs = SystemClock.uptimeMillis(),
+            statusText = NaviI18n.text("準備聆聽…", uiScript),
+            isMicReady = false,
+            requiresSettingsAction = false
+        )
+        controller.feedback.uiTap()
+        engine.startRecording(effectiveMode)
+    }
+
+    fun endVoiceBigBang(commit: Boolean) {
+        val current = voiceBigBangState ?: return
+        if (!commit || current.requiresSettingsAction) {
+            abortVoiceBigBangImmediately()
+            return
+        }
+        if (current.phase == VoiceBigBangState.Phase.ACTIVE) {
+            voiceBigBangState = current.copy(
+                phase = VoiceBigBangState.Phase.RECOGNIZING,
+                statusText = NaviI18n.text("整理講話內容…", appScript)
+            )
+            voiceEngine?.stopAndFinalize()
+        }
+    }
+
+    fun openVoiceSettingsFromOverlay() {
+        abortVoiceBigBangImmediately()
+        NaviSettingsStore.defaults.setBoolean(NaviSettingsKey.openVoiceSettingsRequested, true)
+        (onOpenVoiceSettings ?: onOpenSettings)?.invoke()
+    }
+
+    fun abortVoiceBigBangImmediately() {
+        cancelPendingVoiceDismiss()
+        voiceEngine?.abortRecording()
+        voiceBigBangState = null
+        voiceAudioMeter = VoiceAudioMeter()
+    }
+
+    fun trimVoiceEngineMemoryIfLoaded() {
+        voiceEngine?.trimMemory()
+    }
+
+    fun toggleVoiceMirrorPopover(segmentId: String, anchorRect: Rect) {
+        val session = voiceMirrorSession ?: return
+        val nextId = if (session.activePopoverSegmentId == segmentId) null else segmentId
+        voiceMirrorSession = session.copy(
+            activePopoverSegmentId = nextId,
+            activePopoverAnchorRect = if (nextId != null) anchorRect else null
+        )
+        controller.feedback.uiTap()
+    }
+
+    fun dismissVoiceMirrorPopover() {
+        val session = voiceMirrorSession ?: return
+        if (session.activePopoverSegmentId != null) {
+            voiceMirrorSession = session.copy(
+                activePopoverSegmentId = null,
+                activePopoverAnchorRect = null
+            )
+        }
+    }
+
+    fun dismissVoiceMirrorSession() {
+        voiceMirrorSession = null
+    }
+
+    fun applyVoiceMirrorAlternative(segmentId: String, replacementText: String) {
+        val mirror = voiceMirrorSession ?: return
+        val expectedSuffix = mirror.fullCommittedText
+        if (expectedSuffix.isEmpty()) return
+        val updatedSegments = mirror.segments.map { seg ->
+            if (seg.id == segmentId) seg.copy(text = replacementText) else seg
+        }
+        val newFullText = updatedSegments.joinToString("") { it.text }
+        val replaced = controller.session.output?.replaceTrailingText(expectedSuffix, newFullText) == true
+        if (replaced) {
+            controller.feedback.uiTap()
+            voiceMirrorSession = mirror.copy(
+                segments = updatedSegments,
+                activePopoverSegmentId = null,
+                activePopoverAnchorRect = null
+            )
+        } else {
+            voiceMirrorSession = null
+        }
+    }
+
+    private fun finalizeVoiceObservedUnits(units: List<ASRObservedUnit>) {
+        if (units.isEmpty()) {
+            showVoiceStatusAndDismiss(
+                text = NaviI18n.text("嘸沒聽清講啥", appScript),
+                requiresSettings = false,
+                dismissDelayMs = 1200L
+            )
+            return
+        }
+        val lexicon = controller.session.engine as? NaviLexiconEngine
+        val beforeContext = ClipboardHistoryStore.shared.hostContextProvider?.invoke()?.before
+        voiceRescoreExecutor.execute {
+            val rescored = if (lexicon != null) {
+                lexicon.rescoreASR(units = units, previousContext = beforeContext)
+            } else {
+                val raw = units.joinToString("") { it.text }
+                org.noadiah.navi.open.core.ASRRescoreResult(
+                    text = raw,
+                    rawText = raw,
+                    segments = emptyList(),
+                    elapsedMs = 0.0
+                )
+            }
+            voiceMainHandler.post {
+                val cur = voiceBigBangState
+                if (cur == null || cur.phase == VoiceBigBangState.Phase.IDLE) {
+                    return@post
+                }
+                val finalText = rescored.text
+                if (finalText.isBlank()) {
+                    showVoiceStatusAndDismiss(
+                        text = NaviI18n.text("嘸沒聽清講啥", appScript),
+                        requiresSettings = false,
+                        dismissDelayMs = 1200L
+                    )
+                    return@post
+                }
+                val out = controller.session.overrideOutput ?: controller.session.output
+                out?.insert(finalText)
+                val items = rescored.segments.map { VoiceMirrorSegmentItem.fromRescoredSegment(it) }
+                voiceMirrorSession = if (items.any { it.showsBlueUnderline }) {
+                    VoiceMirrorSession(segments = items)
+                } else {
+                    null
+                }
+                voiceBigBangState = cur.copy(
+                    phase = VoiceBigBangState.Phase.COLLAPSING,
+                    collapseStartUptimeMs = SystemClock.uptimeMillis(),
+                    statusText = ""
+                )
+                voiceAudioMeter = VoiceAudioMeter()
+                scheduleVoiceAutoDismiss(240L)
+            }
+        }
+    }
+
+    private fun showVoiceStatusAndDismiss(
+        text: String,
+        requiresSettings: Boolean,
+        dismissDelayMs: Long
+    ) {
+        val prev = voiceBigBangState
+        voiceBigBangState = (prev ?: VoiceBigBangState()).copy(
+            phase = VoiceBigBangState.Phase.ACTIVE,
+            isMicReady = false,
+            requiresSettingsAction = requiresSettings,
+            statusText = text
+        )
+        voiceAudioMeter = VoiceAudioMeter()
+        scheduleVoiceAutoDismiss(dismissDelayMs)
+    }
+
+    private fun cancelPendingVoiceDismiss() {
+        pendingVoiceDismissRunnable?.let { voiceMainHandler.removeCallbacks(it) }
+        pendingVoiceDismissRunnable = null
+    }
+
+    private fun scheduleVoiceAutoDismiss(delayMs: Long) {
+        cancelPendingVoiceDismiss()
+        val r = Runnable {
+            pendingVoiceDismissRunnable = null
+            voiceBigBangState = null
+            voiceAudioMeter = VoiceAudioMeter()
+        }
+        pendingVoiceDismissRunnable = r
+        voiceMainHandler.postDelayed(r, delayMs)
     }
 
     fun reloadFromSettings() {
@@ -1170,6 +1554,14 @@ class KeyboardViewModel(
         controller.session.usesInlinePreedit = inline
         controller.showsPreeditInBar = !inline
         (controller.feedback as? AndroidHapticKeyFeedback)?.reloadSettings()
+        voiceInputEnabled = store.getBoolean(NaviSettingsKey.VOICE_INPUT_ENABLED, false)
+        voiceRecognitionMode = VoiceRecognitionMode.effective(store)
+        voiceTouchRadiusThresholdDp = store.getDouble(NaviSettingsKey.VOICE_TOUCH_RADIUS_THRESHOLD, 30.0)
+            .toFloat()
+            .coerceIn(22f, 42f)
+        voiceHoldDelayMs = store.getDouble(NaviSettingsKey.VOICE_HOLD_DELAY_MS, 330.0)
+            .toLong()
+            .coerceIn(200L, 600L)
         stateTick += 1
     }
 }

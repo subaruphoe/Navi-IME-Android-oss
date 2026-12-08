@@ -29,6 +29,8 @@ interface TextOutput {
     val hasTextBeforeCursor: Boolean get() = true
     fun canMoveCursor(offset: Int): Boolean = offset != 0 && hasTextBeforeCursor
     fun adjustCursor(offset: Int) {}
+    /** 替換光標前剛上屏的尾部字面文字（用於語音藍線校對條原地更正異寫字）。 */
+    fun replaceTrailingText(expectedSuffix: String, replacement: String): Boolean = false
 }
 
 /** 記憶體內的輸出緩衝，供預覽、試打與測試使用。行為模擬內嵌預編輯（Composing Text）。 */
@@ -95,6 +97,14 @@ class BufferTextOutput(var text: String = "") : TextOutput {
 
     override fun adjustCursor(offset: Int) {
         cursorOffset += offset
+    }
+
+    override fun replaceTrailingText(expectedSuffix: String, replacement: String): Boolean {
+        if (!text.endsWith(expectedSuffix)) return false
+        text = text.dropLast(expectedSuffix.length) + replacement
+        markedText = ""
+        markedCursorOffset = null
+        return true
     }
 }
 
@@ -211,6 +221,7 @@ class InputSession(
     private var appliedGeneration: Int = 0
     private var lookupInFlight: Boolean = false
     private var dictionarySearchGeneration: Int = 0
+    private var englishLookupGeneration: Int = 0
 
     /** 引擎背景工作串行佇列（非同步模式）：候選查詢、選詞記憶、上屏聯想依提交順序執行。 */
     private val engineQueue = Executors.newSingleThreadExecutor { r ->
@@ -1224,6 +1235,56 @@ class InputSession(
         highlightedSyllableIndex = 0
         preeditReading = ""
         onStateChanged?.invoke()
+    }
+
+    /** 純英文模式（`ABC`）作廢進行中的補全查詢。 */
+    fun cancelEnglishCompletions() {
+        englishLookupGeneration += 1
+    }
+
+    /** 純英文模式（`ABC`）查詢單詞前綴補全與大小寫／縮寫修正（非同步模式下經 `engineQueue` 串行執行，主線程零鎖爭用）。 */
+    fun updateEnglishCompletions(
+        wordBuffer: String,
+        limit: Int = 36,
+        completion: (List<Candidate>) -> Unit
+    ) {
+        englishLookupGeneration += 1
+        val expectedGen = englishLookupGeneration
+        if (usesAsyncLookup) {
+            val currentEngine = this.engine
+            engineQueue.execute {
+                val list = currentEngine.englishCompletions(wordBuffer, limit)
+                val exec = uiExecutor
+                if (exec != null) {
+                    exec {
+                        if (englishLookupGeneration == expectedGen) {
+                            completion(list)
+                        }
+                    }
+                } else if (englishLookupGeneration == expectedGen) {
+                    completion(list)
+                }
+            }
+        } else {
+            completion(engine.englishCompletions(wordBuffer, limit))
+        }
+    }
+
+    /** 純英文模式（`ABC`）點選補全／大小寫／縮略詞候選時，將剛直接寫入輸入框的字面字元替換為目標單詞（不寫入 `UserMemoryStore`）。 */
+    fun replaceRecentLiteral(deletingCount: Int, inserting: String) {
+        ClipboardHistoryStore.shared.notifyTypingActivity()
+        canUndoLastCommitMemory = false
+        clearPredictions()
+        if (deletingCount > 0) {
+            repeat(deletingCount) {
+                activeOutput?.deleteBackward()
+                onDidDeleteCommittedCharacter?.invoke()
+            }
+        }
+        if (inserting.isNotEmpty()) {
+            activeOutput?.insert(inserting)
+            onDidInsertLiteral?.invoke(inserting)
+        }
     }
 
     /** 清空當前組字狀態與內嵌暫定文字（不提交上屏），供切換輸入模式或開關詞典搜尋欄時安全重設。 */

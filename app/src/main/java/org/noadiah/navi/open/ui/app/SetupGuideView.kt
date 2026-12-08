@@ -1,23 +1,35 @@
 package org.noadiah.navi.open.ui.app
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,12 +58,19 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.Abc
 import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Button
@@ -74,6 +93,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -99,6 +119,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.noadiah.navi.open.BuildConfig
 import org.noadiah.navi.open.R
 import org.noadiah.navi.open.core.AccentOptionPresentation
 import org.noadiah.navi.open.core.AccentOptions
@@ -109,25 +130,46 @@ import org.noadiah.navi.open.core.NaviSettingsKey
 import org.noadiah.navi.open.core.NaviSettingsStore
 import org.noadiah.navi.open.core.OnboardingPreferences
 import org.noadiah.navi.open.core.OnboardingRomanizationExample
+import org.noadiah.navi.open.core.OnboardingTypingMode
 import org.noadiah.navi.open.core.OnboardingWordGrouping
 import org.noadiah.navi.open.core.RomanizationScheme
 import org.noadiah.navi.open.core.ScriptOutput
+import org.noadiah.navi.open.core.VoiceModelManager
 import org.noadiah.navi.open.data.AppIconManager
+import org.noadiah.navi.open.ui.keyboard.MandarinModeSwitchSymbol
 import kotlinx.coroutines.delay
 
 private enum class OnboardingStep(val order: Int) {
-    ENABLE_KEYBOARD(0),
-    ROMANIZATION_INTRO(1),
-    PHONETIC_REFERENCE(2),
-    DONE(3)
+    WHATS_NEW(0),
+    ENABLE_KEYBOARD(1),
+    MODE_SELECTION(2),
+    ROMANIZATION_INTRO(3),
+    PHONETIC_REFERENCE(4),
+    MANDARIN_INTRO(5),
+    ENHANCED_VOICE(6),
+    DONE(7);
+
+    companion object {
+        fun steps(mode: OnboardingTypingMode, isUpdateFlow: Boolean = false): List<OnboardingStep> {
+            val head = if (isUpdateFlow) WHATS_NEW else ENABLE_KEYBOARD
+            return when (mode) {
+                OnboardingTypingMode.WU_PINYIN -> listOf(
+                    head, MODE_SELECTION, ROMANIZATION_INTRO, PHONETIC_REFERENCE, ENHANCED_VOICE, DONE
+                )
+                OnboardingTypingMode.MANDARIN_HAIPAI -> listOf(
+                    head, MODE_SELECTION, MANDARIN_INTRO, ENHANCED_VOICE, DONE
+                )
+            }
+        }
+    }
 }
 
 /**
- * 原生全螢幕引導頁（無底部 Tab Bar，結構與文案嚴格對齊 iOS `SetupGuideView.swift`，系統跳轉遵循 Android IME 原生流程）：
+ * 原生全螢幕引導頁（無底部 Tab Bar，結構與文案對齊 iOS `SetupGuideView.swift`，系統跳轉遵循 Android IME 原生流程）：
  * 1. Navi IME：App Icon ＋ 品牌引言 ＋ 字形偏好切換 ＋ 啟用鍵盤兩步指引；
- * 2. 認得認得儂个拼音：拼音方案、分尖團、口音設定與動態注音例句詞卡（支援「跳過」直達完成頁）；
- * 3. 看拼音：動態聲韻母總表；
- * 4. 好哉：切換輸入法提示與開始使用。
+ * 2. 打字模式分流：「吳語拼音」／「漢語拼音 + 滬普詞彙」；
+ * 3a. 吳語分支：認得認得儂个拼音（含混打漢語拼音開關）→ 看拼音（聲韻母總表）→ 增強語音輸入 → 好哉；
+ * 3b. 漢語拼音分支：漢語拼音 + 滬普詞彙設定與擬真局部鍵盤互動演示卡 → 增強語音輸入 → 好哉。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -145,10 +187,21 @@ fun SetupGuideView(
     val store = NaviSettingsStore.defaults
     fun t(key: String) = NaviI18n.text(key, script)
 
-    val minStep = if (startAtRomanization && !isReplay) {
-        OnboardingStep.ROMANIZATION_INTRO
+    val isUpdateFlow = startAtRomanization && !isReplay
+    val minStep = if (isUpdateFlow) {
+        OnboardingStep.WHATS_NEW
     } else {
         OnboardingStep.ENABLE_KEYBOARD
+    }
+    val hadSavedSchemeBeforeOnboarding = remember { store.hasKey(NaviSettingsKey.SCHEME) }
+    var selectedTypingMode by remember {
+        mutableStateOf(
+            if (store.hasKey(NaviSettingsKey.mandarinMode)) {
+                OnboardingTypingMode.current(store)
+            } else {
+                OnboardingTypingMode.WU_PINYIN
+            }
+        )
     }
     var step by remember { mutableStateOf(minStep) }
     var skippedFromIntro by remember { mutableStateOf(false) }
@@ -194,14 +247,18 @@ fun SetupGuideView(
         }
         when {
             step == minStep -> if (isReplay) onFinished()
-            step == OnboardingStep.DONE && skippedFromIntro -> {
+            step == OnboardingStep.ENHANCED_VOICE && skippedFromIntro -> {
                 skippedFromIntro = false
                 step = OnboardingStep.ROMANIZATION_INTRO
             }
             else -> {
-                val prev = OnboardingStep.entries.firstOrNull { it.order == step.order - 1 }
-                if (prev != null && prev.order >= minStep.order) {
-                    step = prev
+                val flow = OnboardingStep.steps(selectedTypingMode, isUpdateFlow = isUpdateFlow)
+                val idx = flow.indexOf(step)
+                if (idx > 0) {
+                    val prev = flow[idx - 1]
+                    if (prev.order >= minStep.order) {
+                        step = prev
+                    }
                 }
             }
         }
@@ -224,11 +281,16 @@ fun SetupGuideView(
     }
 
     val primaryActionKey = when (step) {
+        OnboardingStep.WHATS_NEW,
         OnboardingStep.ENABLE_KEYBOARD,
-        OnboardingStep.PHONETIC_REFERENCE -> "接落來"
+        OnboardingStep.MODE_SELECTION,
+        OnboardingStep.MANDARIN_INTRO,
+        OnboardingStep.PHONETIC_REFERENCE,
+        OnboardingStep.ENHANCED_VOICE -> "接落來"
         OnboardingStep.ROMANIZATION_INTRO -> "繼續"
         OnboardingStep.DONE -> "開始使用"
     }
+    val visibleSteps = OnboardingStep.steps(selectedTypingMode, isUpdateFlow = isUpdateFlow)
 
     Scaffold(
         topBar = {
@@ -238,9 +300,10 @@ fun SetupGuideView(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        for (s in OnboardingStep.entries) {
+                        val activePos = visibleSteps.indexOf(step).coerceAtLeast(0)
+                        for ((idx, s) in visibleSteps.withIndex()) {
                             val isActive = s == step
-                            val isReached = s.order <= step.order
+                            val isReached = idx <= activePos
                             Box(
                                 modifier = Modifier
                                     .animateContentSize(animationSpec = tween(220, easing = FastOutSlowInEasing))
@@ -292,7 +355,7 @@ fun SetupGuideView(
                             OutlinedButton(
                                 onClick = {
                                     skippedFromIntro = true
-                                    step = OnboardingStep.DONE
+                                    step = OnboardingStep.ENHANCED_VOICE
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -310,12 +373,30 @@ fun SetupGuideView(
                         Button(
                             onClick = {
                                 when (step) {
-                                    OnboardingStep.ENABLE_KEYBOARD -> step = OnboardingStep.ROMANIZATION_INTRO
+                                    OnboardingStep.WHATS_NEW -> step = OnboardingStep.MODE_SELECTION
+                                    OnboardingStep.ENABLE_KEYBOARD -> step = OnboardingStep.MODE_SELECTION
+                                    OnboardingStep.MODE_SELECTION -> {
+                                        if (!store.hasKey(NaviSettingsKey.mandarinMode)) {
+                                            OnboardingTypingMode.apply(
+                                                selectedTypingMode,
+                                                store = store,
+                                                preserveExistingWuScheme = hadSavedSchemeBeforeOnboarding
+                                            )
+                                            localRevision += 1
+                                        }
+                                        step = if (selectedTypingMode == OnboardingTypingMode.WU_PINYIN) {
+                                            OnboardingStep.ROMANIZATION_INTRO
+                                        } else {
+                                            OnboardingStep.MANDARIN_INTRO
+                                        }
+                                    }
                                     OnboardingStep.ROMANIZATION_INTRO -> {
                                         skippedFromIntro = false
                                         step = OnboardingStep.PHONETIC_REFERENCE
                                     }
-                                    OnboardingStep.PHONETIC_REFERENCE -> step = OnboardingStep.DONE
+                                    OnboardingStep.PHONETIC_REFERENCE -> step = OnboardingStep.ENHANCED_VOICE
+                                    OnboardingStep.MANDARIN_INTRO -> step = OnboardingStep.ENHANCED_VOICE
+                                    OnboardingStep.ENHANCED_VOICE -> step = OnboardingStep.DONE
                                     OnboardingStep.DONE -> completeOnboarding()
                                 }
                             },
@@ -377,6 +458,7 @@ fun SetupGuideView(
                     contentAlignment = Alignment.TopCenter
                 ) {
                     when (currentStep) {
+                        OnboardingStep.WHATS_NEW -> WhatsNewUpdateStepContent(script = script)
                         OnboardingStep.ENABLE_KEYBOARD -> EnableKeyboardStepContent(
                             script = script,
                             outputScript = outputScript,
@@ -385,6 +467,19 @@ fun SetupGuideView(
                                 store.setString(NaviSettingsKey.SCRIPT, selected.rawValue)
                                 NaviI18n.setAppScript(selected, store)
                                 onScriptChange?.invoke(selected)
+                                localRevision += 1
+                            }
+                        )
+                        OnboardingStep.MODE_SELECTION -> ModeSelectionStepContent(
+                            script = script,
+                            selectedMode = selectedTypingMode,
+                            onSelectMode = { option ->
+                                selectedTypingMode = option
+                                OnboardingTypingMode.apply(
+                                    option,
+                                    store = store,
+                                    preserveExistingWuScheme = hadSavedSchemeBeforeOnboarding
+                                )
                                 localRevision += 1
                             }
                         )
@@ -401,6 +496,17 @@ fun SetupGuideView(
                             settingsRevision = localRevision,
                             showOnboardingHero = true
                         )
+                        OnboardingStep.MANDARIN_INTRO -> MandarinIntroStepContent(
+                            uiScript = script,
+                            outputScript = outputScript,
+                            localRevision = localRevision,
+                            onChanged = { localRevision += 1 }
+                        )
+                        OnboardingStep.ENHANCED_VOICE -> EnhancedVoiceOnboardingStepContent(
+                            script = script,
+                            localRevision = localRevision,
+                            onChanged = { localRevision += 1 }
+                        )
                         OnboardingStep.DONE -> OnboardingDoneStepContent(
                             script = script,
                             isImeEnabled = isImeEnabled,
@@ -409,6 +515,235 @@ fun SetupGuideView(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WhatsNewUpdateStepContent(script: ScriptOutput) {
+    fun t(key: String) = NaviI18n.text(key, script)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        AnimatedHeroIcon(icon = Icons.Default.AutoAwesome)
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Navi ${BuildConfig.VERSION_NAME} ${t("更新了啥？")}",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = t("箇趟更新加進了幾隻重要新功能，接落來帶儂快速過一趟設定。儂原來个口音搭詞庫偏好會原封不動留牢。"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 6.dp)
+            )
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column {
+                WhatsNewFeatureRow(
+                    title = t("普通話「海派雙軌」轉正"),
+                    detail = t("全新「吳／普」雙氣泡切換鍵，支援普通話搭滬普雙軌輸入，候選字下頭好標上海閑話讀音。"),
+                    iconContent = {
+                        MandarinModeSwitchSymbol(
+                            tint = MaterialTheme.colorScheme.primary,
+                            semibold = true,
+                            modifier = Modifier.size(width = 21.dp, height = 15.dp)
+                        )
+                    }
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 68.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                )
+                WhatsNewFeatureRow(
+                    title = t("免費「光明節」主題皮膚"),
+                    detail = t("聖殿藍釉搭 Na Nach 幾何光環，配九燈燭火微光，免費直接用。"),
+                    icon = Icons.Outlined.Palette
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 68.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                )
+                WhatsNewFeatureRow(
+                    title = t("現代英語補全升級"),
+                    detail = t("收錄 33,901 條英語詞彙搭縮寫，支援中英混打前綴補全搭 ABC 即時預測。"),
+                    icon = Icons.Outlined.Abc
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 68.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                )
+                WhatsNewFeatureRow(
+                    title = t("本地離線「增強語音輸入」"),
+                    detail = t("內置離線 Qwen3-ASR 模型，結合吳語音系二階段重排搭藍線就地校對，完全免費本地運行。"),
+                    icon = Icons.Outlined.Mic
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EnhancedVoiceOnboardingStepContent(
+    script: ScriptOutput,
+    localRevision: Int,
+    onChanged: () -> Unit
+) {
+    val context = LocalContext.current
+    val store = NaviSettingsStore.defaults
+    val t = { key: String -> NaviI18n.text(key, script) }
+
+    var voiceEnabled by remember(localRevision) {
+        mutableStateOf(store.getBoolean(NaviSettingsKey.VOICE_INPUT_ENABLED, false))
+    }
+    var micGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val modelState by VoiceModelManager.shared.stateFlow.collectAsState()
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        micGranted = granted
+    }
+
+    LaunchedEffect(Unit) {
+        VoiceModelManager.shared.refreshState()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        AnimatedHeroIcon(icon = Icons.Outlined.Mic)
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = t("增強語音輸入"),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = t("扗鍵盤上大面積指腹撳牢即可聽儂講上海閑話；講完自動二階段糾音上屏，藍字可就地改字。"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 8.dp)
+            )
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column {
+                SettingsSwitchRow(
+                    title = t("啟用增強語音輸入"),
+                    checked = voiceEnabled,
+                    onCheckedChange = { next ->
+                        voiceEnabled = next
+                        store.setBoolean(NaviSettingsKey.VOICE_INPUT_ENABLED, next)
+                        onChanged()
+                        if (next && !micGranted) {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                VoiceModelDownloadRows(
+                    script = script,
+                    modelState = modelState
+                )
+            }
+        }
+
+        if (voiceEnabled && !micGranted) {
+            OutlinedButton(
+                onClick = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                shape = CircleShape
+            ) {
+                Text(t("授權咪克風權限"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun WhatsNewFeatureRow(
+    title: String,
+    detail: String,
+    icon: ImageVector? = null,
+    iconContent: (@Composable () -> Unit)? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .background(
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    shape = RoundedCornerShape(10.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (iconContent != null) {
+                iconContent()
+            } else if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -589,6 +924,9 @@ private fun RomanizationIntroStepContent(
     var distinguishesTsiedoe by remember(localRevision) {
         mutableStateOf(store.getBoolean(NaviSettingsKey.DISTINGUISHES_TSIEDOE, false))
     }
+    var mandarinPinyin by remember(localRevision) {
+        mutableStateOf(store.getBoolean(NaviSettingsKey.MANDARIN_PINYIN, true))
+    }
     val affricateShorthand = remember(localRevision) {
         store.getBoolean(NaviSettingsKey.AFFRICATE_SHORTHAND, false)
     }
@@ -723,6 +1061,34 @@ private fun RomanizationIntroStepContent(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            val next = !mandarinPinyin
+                            mandarinPinyin = next
+                            store.setBoolean(NaviSettingsKey.MANDARIN_PINYIN, next)
+                            onChanged()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = t("混打漢語拼音"),
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = mandarinPinyin,
+                        onCheckedChange = {
+                            mandarinPinyin = it
+                            store.setBoolean(NaviSettingsKey.MANDARIN_PINYIN, it)
+                            onChanged()
+                        }
+                    )
+                }
             }
         }
 
@@ -811,6 +1177,565 @@ private fun OnboardingWordCard(
 }
 
 @Composable
+private fun ModeSelectionStepContent(
+    script: ScriptOutput,
+    selectedMode: OnboardingTypingMode,
+    onSelectMode: (OnboardingTypingMode) -> Unit
+) {
+    fun t(key: String) = NaviI18n.text(key, script)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        AnimatedHeroIcon(icon = Icons.Outlined.Keyboard)
+
+        Text(
+            text = t("揀儂平常辰光歡喜个打字模式"),
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center
+        )
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            for (mode in OnboardingTypingMode.entries) {
+                val isSelected = mode == selectedMode
+                val cardShape = RoundedCornerShape(20.dp)
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .clickable { onSelectMode(mode) },
+                    shape = cardShape,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    },
+                    border = BorderStroke(
+                        width = if (isSelected) 1.5.dp else 1.dp,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                        }
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .background(
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHighest
+                                    },
+                                    shape = CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val iconTint = if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            if (mode == OnboardingTypingMode.WU_PINYIN) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Translate,
+                                    contentDescription = null,
+                                    tint = iconTint,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            } else {
+                                MandarinModeSwitchSymbol(
+                                    tint = iconTint,
+                                    semibold = true,
+                                    modifier = Modifier.size(width = 24.dp, height = 18.dp)
+                                )
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = t(mode.titleKey),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = t(mode.subtitleKey),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Icon(
+                            imageVector = if (isSelected) {
+                                Icons.Default.CheckCircle
+                            } else {
+                                Icons.Outlined.RadioButtonUnchecked
+                            },
+                            contentDescription = null,
+                            tint = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outline
+                            },
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = selectedMode == OnboardingTypingMode.MANDARIN_HAIPAI) {
+            Text(
+                text = t("上海閑話拼音默認設做「錢乃榮方案」（拼法搭漢語拼音接近，後首來好扗設定裏向改）。"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 8.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun MandarinIntroStepContent(
+    uiScript: ScriptOutput,
+    outputScript: ScriptOutput,
+    localRevision: Int,
+    onChanged: () -> Unit
+) {
+    val store = NaviSettingsStore.defaults
+    fun t(key: String) = NaviI18n.text(key, uiScript)
+
+    var showWuReading by remember(localRevision) {
+        mutableStateOf(store.getBoolean(NaviSettingsKey.MANDARIN_SHOW_WU_READING, true))
+    }
+
+    val heroScale = remember { Animatable(0.78f) }
+    LaunchedEffect(Unit) {
+        delay(160)
+        heroScale.animateTo(1f, tween(320, easing = FastOutSlowInEasing))
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 12.dp)
+                .size(76.dp)
+                .scale(heroScale.value)
+                .background(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            MandarinModeSwitchSymbol(
+                tint = MaterialTheme.colorScheme.primary,
+                semibold = true,
+                modifier = Modifier.size(width = 36.dp, height = 26.dp)
+            )
+        }
+
+        Text(
+            text = t("漢語拼音 + 滬普詞彙"),
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center
+        )
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            val next = !showWuReading
+                            showWuReading = next
+                            store.setBoolean(NaviSettingsKey.MANDARIN_SHOW_WU_READING, next)
+                            onChanged()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = t("普通話候選顯示上海話讀音"),
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = showWuReading,
+                        onCheckedChange = {
+                            showWuReading = it
+                            store.setBoolean(NaviSettingsKey.MANDARIN_SHOW_WU_READING, it)
+                            onChanged()
+                        }
+                    )
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = t("試試看撳工具列丄个"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            MandarinModeSwitchSymbol(
+                tint = MaterialTheme.colorScheme.primary,
+                semibold = true,
+                modifier = Modifier.size(width = 20.dp, height = 14.5.dp)
+            )
+        }
+
+        MandarinInteractiveDemoCard(
+            uiScript = uiScript,
+            outputScript = outputScript,
+            showWuReading = showWuReading,
+            localRevision = localRevision
+        )
+
+        Text(
+            text = t("上海閑話拼音默認設做「錢乃榮方案」（拼法搭漢語拼音接近，後首來好扗設定裏向改）。"),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 8.dp)
+        )
+    }
+}
+
+private data class MandarinDemoCandidate(
+    val traditional: String,
+    val simplified: String,
+    val wuReading: String
+)
+
+private data class MandarinDemoScene(
+    val composing: String,
+    val candidates: List<MandarinDemoCandidate>
+)
+
+@Composable
+private fun MandarinInteractiveDemoCard(
+    uiScript: ScriptOutput,
+    outputScript: ScriptOutput,
+    showWuReading: Boolean,
+    localRevision: Int
+) {
+    val store = NaviSettingsStore.defaults
+    fun t(key: String) = NaviI18n.text(key, uiScript)
+
+    val scheme = remember(localRevision) {
+        RomanizationScheme.fromRawValue(store.getString(NaviSettingsKey.SCHEME))
+    }
+    val accent = remember(localRevision, scheme) {
+        AccentOptionPresentation.effectiveOptions(AccentOptions.load(store), scheme)
+    }
+    val affricateShorthand = remember(localRevision) {
+        store.getBoolean(NaviSettingsKey.AFFRICATE_SHORTHAND, false)
+    }
+    val checkedToneCoda = remember(localRevision) {
+        CheckedToneCoda.load(store)
+    }
+
+    var isMandarin by remember { mutableStateOf(true) }
+    var hasToggledOnce by remember { mutableStateOf(false) }
+    var sceneIndex by remember { mutableIntStateOf(0) }
+    var spaceFlashLabel by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1750)
+            sceneIndex = (sceneIndex + 1) % 3
+        }
+    }
+
+    LaunchedEffect(spaceFlashLabel) {
+        if (spaceFlashLabel != null) {
+            delay(850)
+            spaceFlashLabel = null
+        }
+    }
+
+    val mandarinScenes = remember {
+        listOf(
+            MandarinDemoScene(
+                composing = "xihuan",
+                candidates = listOf(
+                    MandarinDemoCandidate("歡喜", "欢喜", "huoe shi"),
+                    MandarinDemoCandidate("喜歡", "喜欢", "shi huoe"),
+                    MandarinDemoCandidate("欣喜", "欣喜", "sin shi")
+                )
+            ),
+            MandarinDemoScene(
+                composing = "chifan",
+                candidates = listOf(
+                    MandarinDemoCandidate("喫飯", "吃饭", "chiq vae"),
+                    MandarinDemoCandidate("吃飯", "吃饭", "chiq vae"),
+                    MandarinDemoCandidate("用飯", "用饭", "yon vae")
+                )
+            ),
+            MandarinDemoScene(
+                composing = "shenme",
+                candidates = listOf(
+                    MandarinDemoCandidate("啥物事", "啥物事", "sa meq zy"),
+                    MandarinDemoCandidate("什麼", "什么", "zaeq me"),
+                    MandarinDemoCandidate("啥個", "啥个", "sa gheq")
+                )
+            )
+        )
+    }
+    val wuScenes = remember {
+        listOf(
+            MandarinDemoScene(
+                composing = "huoeshi",
+                candidates = listOf(
+                    MandarinDemoCandidate("歡喜", "欢喜", "huoe shi"),
+                    MandarinDemoCandidate("會事", "会事", "we zy")
+                )
+            ),
+            MandarinDemoScene(
+                composing = "chiqvae",
+                candidates = listOf(
+                    MandarinDemoCandidate("喫飯", "吃饭", "chiq vae"),
+                    MandarinDemoCandidate("切飯", "切饭", "tshiq vae")
+                )
+            ),
+            MandarinDemoScene(
+                composing = "nonhau",
+                candidates = listOf(
+                    MandarinDemoCandidate("儂好", "侬好", "non hau"),
+                    MandarinDemoCandidate("濃好", "浓好", "non hau")
+                )
+            )
+        )
+    }
+
+    val currentScene = if (isMandarin) mandarinScenes[sceneIndex] else wuScenes[sceneIndex]
+    val pulseTransition = rememberInfiniteTransition(label = "MandarinTogglePulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 0.92f,
+        targetValue = 1.24f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "MandarinTogglePulseScale"
+    )
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.6f,
+        targetValue = 0.12f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "MandarinTogglePulseAlpha"
+    )
+
+    fun toggleDemoMode() {
+        val next = !isMandarin
+        isMandarin = next
+        hasToggledOnce = true
+        sceneIndex = 0
+        spaceFlashLabel = t(if (next) "普通話" else "上海閑話")
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface
+                ) {
+                    Text(
+                        text = currentScene.composing,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+
+                Box(contentAlignment = Alignment.Center) {
+                    if (!hasToggledOnce) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .scale(pulseScale)
+                                .alpha(pulseAlpha)
+                                .border(2.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                        )
+                    }
+                    Surface(
+                        onClick = ::toggleDemoMode,
+                        shape = CircleShape,
+                        color = if (isMandarin) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        }
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            MandarinModeSwitchSymbol(
+                                tint = if (isMandarin) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                semibold = true,
+                                modifier = Modifier.size(width = 21.dp, height = 15.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                currentScene.candidates.forEachIndexed { idx, candidate ->
+                    val wordText = if (outputScript == ScriptOutput.TRADITIONAL) {
+                        candidate.traditional
+                    } else {
+                        candidate.simplified
+                    }
+                    val convertedReading = remember(
+                        candidate.wuReading,
+                        scheme,
+                        accent,
+                        affricateShorthand,
+                        checkedToneCoda
+                    ) {
+                        OnboardingRomanizationExample.Token(
+                            traditional = candidate.traditional,
+                            simplified = candidate.simplified,
+                            reading = candidate.wuReading
+                        ).displayReading(
+                            scheme = scheme,
+                            distinguishesTsiedoe = false,
+                            accent = accent,
+                            affricateShorthand = affricateShorthand,
+                            checkedToneCoda = checkedToneCoda
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (idx == 0) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = wordText,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (idx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (!isMandarin || showWuReading) {
+                                Text(
+                                    text = convertedReading,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                onClick = ::toggleDemoMode,
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 1.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Crossfade(
+                        targetState = spaceFlashLabel ?: t(if (isMandarin) "普通話" else "上海閑話"),
+                        label = "DemoSpaceLabel"
+                    ) { label ->
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (spaceFlashLabel != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun OnboardingDoneStepContent(
     script: ScriptOutput,
     isImeEnabled: Boolean,
@@ -876,6 +1801,68 @@ private fun OnboardingDoneStepContent(
             isCompleted = isImeEnabled && isImeSelected,
             onClick = {
                 if (isImeEnabled) showInputMethodPicker(context) else openInputMethodSettings(context)
+            }
+        )
+
+        val switchModeDetail = buildAnnotatedString {
+            append(t("儂好撳"))
+            append(" ")
+            appendInlineContent("mandarinSwitch", "mandarinSwitch")
+            append(" ")
+            append(t("進入普通話輸入模式，撳"))
+            append(" ")
+            appendInlineContent("dictionary", "dictionary")
+            append(" ")
+            append(t("來看完整个上海閑話發音。"))
+        }
+        val inlineModeIcons = mapOf(
+            "mandarinSwitch" to InlineTextContent(
+                Placeholder(
+                    width = 18.sp,
+                    height = 14.sp,
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                )
+            ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    MandarinModeSwitchSymbol(
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            },
+            "dictionary" to InlineTextContent(
+                Placeholder(
+                    width = 16.sp,
+                    height = 16.sp,
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.LibraryBooks,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        )
+
+        StepRow(
+            icon = Icons.Outlined.Translate,
+            iconContent = {
+                MandarinModeSwitchSymbol(
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    semibold = true,
+                    modifier = Modifier.size(width = 21.dp, height = 15.dp)
+                )
+            },
+            title = t("隨時切換上海閑話搭普通話"),
+            detailContent = {
+                Text(
+                    text = switchModeDetail,
+                    inlineContent = inlineModeIcons,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         )
     }
@@ -948,6 +1935,7 @@ private fun StepRow(
     title: String,
     detail: String = "",
     detailContent: (@Composable () -> Unit)? = null,
+    iconContent: (@Composable () -> Unit)? = null,
     isCompleted: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
@@ -975,12 +1963,16 @@ private fun StepRow(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = if (isCompleted) Icons.Default.Check else icon,
-                contentDescription = null,
-                tint = if (isCompleted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
+            if (iconContent != null && !isCompleted) {
+                iconContent()
+            } else {
+                Icon(
+                    imageVector = if (isCompleted) Icons.Default.Check else icon,
+                    contentDescription = null,
+                    tint = if (isCompleted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
         Spacer(modifier = Modifier.width(14.dp))
         Column(

@@ -49,8 +49,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
@@ -80,9 +82,13 @@ import org.noadiah.navi.open.core.NaviI18n
 import org.noadiah.navi.open.core.ResolvedKeyTouch
 import org.noadiah.navi.open.core.ScriptOutput
 import org.noadiah.navi.open.core.ShiftState
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -248,8 +254,14 @@ fun KeyButton(
 
     var keyBounds by remember(spec.id) { mutableStateOf<Rect?>(null) }
 
-    fun finishVisualPress() {
+    fun finishVisualPress(immediate: Boolean = false) {
         activeFlickPreview = null
+        if (immediate) {
+            releaseJob?.cancel()
+            releaseJob = null
+            isPressed = false
+            return
+        }
         val elapsed = System.currentTimeMillis() - pressStartMs
         if (elapsed >= 18L) {
             releaseJob?.cancel()
@@ -284,6 +296,12 @@ fun KeyButton(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
+                    if (model.isVoiceBigBangActive) {
+                        return@awaitEachGesture
+                    }
+                    val cancelGenAtDown = model.voiceTouchCancelGeneration
+                    fun isVoiceCancelled(): Boolean =
+                        model.isVoiceBigBangActive || model.voiceTouchCancelGeneration != cancelGenAtDown
 
                     releaseJob?.cancel()
                     releaseJob = null
@@ -318,7 +336,7 @@ fun KeyButton(
                             val guideJob = scope.launch {
                                 delay(220L)
                                 longPressed = true
-                                if (direction == FlickDirection.CENTER) {
+                                if (direction == FlickDirection.CENTER && !isVoiceCancelled()) {
                                     model.showFlickCrossGuide()
                                 }
                             }
@@ -327,7 +345,7 @@ fun KeyButton(
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) {
-                                    released = true
+                                    released = !change.isConsumed && !isVoiceCancelled()
                                     break
                                 }
                                 val rawDx = change.position.x - down.position.x
@@ -357,7 +375,7 @@ fun KeyButton(
                                 }
                             }
                             guideJob.cancel()
-                            if (released) {
+                            if (released && !isVoiceCancelled()) {
                                 model.endFlickCrossKeyPress()
                             } else {
                                 model.cancelFlickCrossKeyPress()
@@ -369,7 +387,7 @@ fun KeyButton(
                             repeatJob?.cancel()
                             repeatJob = scope.launch {
                                 delay(380L)
-                                while (isActive) {
+                                while (isActive && !isVoiceCancelled()) {
                                     if (!model.performRepeatDelete()) break
                                     delay(65L)
                                 }
@@ -384,14 +402,14 @@ fun KeyButton(
                             var longPressTriggered = false
                             val longPressJob = scope.launch {
                                 delay(350L)
-                                if (model.handleLongPressReturn()) {
+                                if (!isVoiceCancelled() && model.handleLongPressReturn()) {
                                     longPressTriggered = true
                                 }
                             }
                             val up = waitForUpOrCancellation()
                             longPressJob.cancel()
                             if (!longPressTriggered) {
-                                if (up != null) {
+                                if (up != null && !isVoiceCancelled()) {
                                     model.pressEnded(token, action)
                                 } else {
                                     model.pressCancelled(token)
@@ -409,6 +427,7 @@ fun KeyButton(
                             val longPressJob = if (!committedComposing) {
                                 scope.launch {
                                     delay(300L)
+                                    if (isVoiceCancelled()) return@launch
                                     cursorMode = true
                                     accumulated = 0f
                                     model.activateTrackpadMode()
@@ -421,7 +440,7 @@ fun KeyButton(
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) {
-                                    released = true
+                                    released = !change.isConsumed && !isVoiceCancelled()
                                     break
                                 }
                                 if (!committedComposing && !cursorMode && abs(change.position.x - down.position.x) >= dragActivatePx) {
@@ -442,7 +461,7 @@ fun KeyButton(
                                 lastX = change.position.x
                             }
                             longPressJob?.cancel()
-                            if (released) {
+                            if (released && !isVoiceCancelled()) {
                                 model.endSpacePress()
                             } else {
                                 model.cancelSpacePress()
@@ -454,7 +473,7 @@ fun KeyButton(
                             var flickActive = false
                             val longPressJob = scope.launch {
                                 delay(400L)
-                                if (!flickActive) {
+                                if (!flickActive && !isVoiceCancelled()) {
                                     val bounds = keyBounds
                                     if (bounds != null) {
                                         menuShown = true
@@ -467,7 +486,7 @@ fun KeyButton(
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) {
-                                    released = true
+                                    released = !change.isConsumed && !isVoiceCancelled()
                                     break
                                 }
                                 val dx = change.position.x - down.position.x
@@ -487,16 +506,16 @@ fun KeyButton(
                             }
                             longPressJob.cancel()
                             when {
+                                isVoiceCancelled() || !released -> model.dismissVariantMenu()
                                 menuShown -> model.commitVariantSelection()
-                                flickActive && released && !flickString.isNullOrEmpty() -> {
+                                flickActive && !flickString.isNullOrEmpty() -> {
                                     val token = model.pressBegan(action, timeMs = downTimeMs)
                                     model.commitFlickDown(token, flickString)
                                 }
-                                released -> {
+                                else -> {
                                     val token = model.pressBegan(action, timeMs = downTimeMs)
                                     model.pressEnded(token, action)
                                 }
-                                else -> model.dismissVariantMenu()
                             }
                         }
 
@@ -524,7 +543,7 @@ fun KeyButton(
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) {
-                                    released = true
+                                    released = !change.isConsumed && !isVoiceCancelled()
                                     break
                                 }
                                 val dx = change.position.x - down.position.x
@@ -572,14 +591,14 @@ fun KeyButton(
                             }
 
                             when {
-                                !released || cancelledOutside -> model.pressCancelled(token)
+                                !released || cancelledOutside || isVoiceCancelled() -> model.pressCancelled(token)
                                 flickActive && !flickString.isNullOrEmpty() -> model.commitFlickDown(token, flickString)
                                 else -> model.pressEnded(token, currentAction)
                             }
                         }
                     }
 
-                    finishVisualPress()
+                    finishVisualPress(immediate = isVoiceCancelled())
                 }
             },
         contentAlignment = Alignment.Center
@@ -591,7 +610,8 @@ fun KeyButton(
             keyShape = keyShape,
             cornerRadius = cornerRadius,
             isPressed = isPressed,
-            isAccentReturnKey = isAccentReturnKey
+            isAccentReturnKey = isAccentReturnKey,
+            isSpaceKey = spec.action == KeyAction.Space
         ) {
             if (!flickHint.isNullOrEmpty() && activeFlickPreview == null) {
                 Text(
@@ -656,6 +676,7 @@ private fun KeyCapSurface(
     cornerRadius: Dp,
     isPressed: Boolean,
     isAccentReturnKey: Boolean,
+    isSpaceKey: Boolean = false,
     content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit
 ) {
     when (theme.capStyle) {
@@ -757,6 +778,71 @@ private fun KeyCapSurface(
             }
         }
 
+        KeyCapStyle.HANUKKAH_GLOW -> {
+            val lipDp = 1.4.dp
+            val lipColor = if (isAccentReturnKey) theme.returnKeyBottomLipColor else theme.keyBottomLipColor
+            val innerShape = RoundedCornerShape((cornerRadius - 2.2.dp).coerceAtLeast(4.dp))
+            val capBgModifier = if (isAccentReturnKey && !isPressed && theme.prominentReturnGradientColors.size >= 2) {
+                Modifier.background(
+                    brush = Brush.verticalGradient(theme.prominentReturnGradientColors),
+                    shape = keyShape
+                )
+            } else {
+                Modifier.background(color = fill, shape = keyShape)
+            }
+            val borderModifier = when {
+                isAccentReturnKey -> Modifier
+                theme.neonRimColors.size >= 2 -> Modifier.border(
+                    width = 0.85.dp,
+                    brush = Brush.linearGradient(theme.neonRimColors),
+                    shape = keyShape
+                )
+                theme.keyBorderColor != Color.Transparent -> Modifier.border(
+                    width = 0.85.dp,
+                    color = theme.keyBorderColor,
+                    shape = keyShape
+                )
+                else -> Modifier
+            }
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (!isPressed) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(color = lipColor, shape = keyShape)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height((capHeight - if (isPressed) 0.dp else lipDp).coerceAtLeast(1.dp))
+                        .offset(y = if (isPressed) 1.2.dp else 0.dp)
+                        .then(capBgModifier)
+                        .then(borderModifier),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isAccentReturnKey) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(2.2.dp)
+                                .border(
+                                    width = 0.85.dp,
+                                    color = Color(0xFFFFECB3).copy(alpha = 0.62f),
+                                    shape = innerShape
+                                )
+                        )
+                    } else if (isSpaceKey) {
+                        HanukkahSpaceMotif(
+                            tint = theme.toolbarTintColor ?: theme.keyBorderColor,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    content()
+                }
+            }
+        }
+
         KeyCapStyle.TYPEWRITER_RING -> {
             val innerShape = RoundedCornerShape((cornerRadius - 2.dp).coerceAtLeast(6.dp))
             Box(
@@ -773,6 +859,60 @@ private fun KeyCapSurface(
                 contentAlignment = Alignment.Center,
                 content = content
             )
+        }
+    }
+}
+
+@Composable
+private fun HanukkahSpaceMotif(
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val flameGold = Color(0xFFF1C048)
+
+        // 左側細線大衛六芒星（Magen David）
+        if (w >= 90.dp.toPx()) {
+            val starSize = min(13.dp.toPx(), h * 0.30f)
+            val r = starSize * 0.48f
+            val sx = 16.dp.toPx()
+            val sy = h * 0.50f
+            val star = Path().apply {
+                for (startAngle in listOf(-PI / 2.0, PI / 2.0)) {
+                    for (idx in 0..2) {
+                        val angle = startAngle + idx * (2.0 * PI / 3.0)
+                        val px = sx + r * cos(angle).toFloat()
+                        val py = sy + r * sin(angle).toFloat()
+                        if (idx == 0) moveTo(px, py) else lineTo(px, py)
+                    }
+                    close()
+                }
+            }
+            drawPath(
+                path = star,
+                color = tint.copy(alpha = 0.28f),
+                style = Stroke(width = 0.85.dp.toPx(), join = StrokeJoin.Round)
+            )
+        }
+
+        // 頂緣 9 點九燈燭台微光星點（中央 Shamash 略高一格）
+        if (w >= 110.dp.toPx()) {
+            val spread = min(w * 0.42f, 68.dp.toPx())
+            val startX = w * 0.5f - spread * 0.5f
+            val step = spread / 8.0f
+            for (i in 0..8) {
+                val isShamash = (i == 4)
+                val cx = startX + i * step
+                val cy = if (isShamash) 5.2.dp.toPx() else 6.8.dp.toPx()
+                val r = (if (isShamash) 1.55f else 1.15f).dp.toPx()
+                drawCircle(
+                    color = flameGold.copy(alpha = if (isShamash) 0.62f else 0.38f),
+                    radius = r,
+                    center = Offset(cx, cy)
+                )
+            }
         }
     }
 }

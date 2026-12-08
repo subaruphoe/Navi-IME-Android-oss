@@ -106,6 +106,8 @@ enum class KeyCapStyle {
     TACTILE_3D,
     /** 溫潤釉面微高光鍵帽（越窯青瓷、白玉蘭） */
     GLAZED,
+    /** 光明節 Na Nach 幾何光環燭光鍵帽（漸變細邊＋燭台琥珀金確認鍵） */
+    HANUKKAH_GLOW,
     /** 復古打字機金屬包圈圓鍵（老上海打字機） */
     TYPEWRITER_RING
 }
@@ -706,10 +708,12 @@ data class NaviKeyboardDimensions(
             val baseCap = when (skin) {
                 KeyboardSkinID.SYSTEM -> KeyCapStyle.FLAT
                 KeyboardSkinID.TANAKH -> KeyCapStyle.MANUSCRIPT_SEAL
+                KeyboardSkinID.HANUKKAH -> KeyCapStyle.HANUKKAH_GLOW
             }
             val baseRadius = when (skin) {
                 KeyboardSkinID.SYSTEM -> 8.5
                 KeyboardSkinID.TANAKH -> 9.0
+                KeyboardSkinID.HANUKKAH -> 10.0
             }
             return when (layoutClass) {
                 KeyboardLayoutClass.COMPACT -> NaviKeyboardDimensions(
@@ -1595,7 +1599,11 @@ class KeyboardController(
         }
 
     val displayedCandidates: List<Candidate>
-        get() = if (showsKaomoji) KaomojiLibrary.candidates.ifEmpty { KaomojiCatalog.candidates } else session.candidates
+        get() = when {
+            showsKaomoji -> KaomojiLibrary.candidates.ifEmpty { KaomojiCatalog.candidates }
+            englishMode -> englishCandidates
+            else -> session.candidates
+        }
 
     var activePanel: ToolbarPanel? = null
         set(value) {
@@ -1641,6 +1649,9 @@ class KeyboardController(
     /** 是否處於「普通話（海派雙軌）」輸入模式（由工具列獨立切換，與詞典面板解耦）。 */
     var isMandarinMode: Boolean = false
         private set
+
+    /** 是否將普通話／上海話模式持久化至設定存儲（僅系統鍵盤服務啟用，單元測試維持隔離）。 */
+    var persistsMandarinMode: Boolean = false
 
     /** 向後相容別名。 */
     val isMandarinReverseLookup: Boolean
@@ -1812,6 +1823,9 @@ class KeyboardController(
         set(value) {
             if (field != value) {
                 field = value
+                if (!value) {
+                    resetEnglishTypingState()
+                }
                 notifyStateChanged()
             }
         }
@@ -1821,6 +1835,13 @@ class KeyboardController(
         set(value) {
             englishMode = value
         }
+
+    /** 純英文（`ABC`）模式下的即時單詞補全／大小寫縮寫修正與空白後下詞預測列表。 */
+    var englishCandidates: List<Candidate> = emptyList()
+        private set
+    private var englishTypingBuffer: String = ""
+    private var lastEnglishWord: String = ""
+    private var englishNextWordNeedsLeadingSpace: Boolean = false
 
     var currencySymbol: String = "¥"
         set(value) {
@@ -2039,7 +2060,18 @@ class KeyboardController(
             ?: NaviI18n.currentAppScript()
         showsKeyCallouts = store.getBoolean(NaviSettingsKey.keyCallouts, false)
         skin = KeyboardSkinPreferences.activeSkin(store)
+        if (persistsMandarinMode && store.hasKey(NaviSettingsKey.mandarinMode)) {
+            isMandarinMode = store.getBoolean(NaviSettingsKey.mandarinMode, false)
+        }
         syncEngineTypoPreferences()
+    }
+
+    /** 於鍵盤啟動／出現時無閃現套用持久化存儲的輸入模式狀態。 */
+    fun applyStoredMandarinMode(enabled: Boolean) {
+        if (enabled == isMandarinMode) return
+        session.clearComposing()
+        isMandarinMode = enabled
+        notifyStateChanged()
     }
 
     private fun syncEngineTypoPreferences() {
@@ -2153,6 +2185,9 @@ class KeyboardController(
             englishMode = false
         }
         isMandarinMode = enabled
+        if (persistsMandarinMode) {
+            NaviSettingsStore.defaults.setBoolean(NaviSettingsKey.mandarinMode, enabled)
+        }
         mode = KeyboardMode.LETTERS
         shift = ShiftState.OFF
 
@@ -2739,6 +2774,24 @@ class KeyboardController(
         pendingPresses.removeAll { it.token == token }
     }
 
+    /** 取消所有尚未抬手上屏的延遲按鍵狀態（例如大面積長按進入增強語音時使用）。 */
+    fun cancelAllPendingPresses() {
+        pendingPresses.clear()
+        if (deferredReturnToken != null || pendingReturnTapTimeMs != null || isForcingNewlineReturn) {
+            deferredReturnToken = null
+            cancelReturnPress()
+        }
+        if (pendingSpaceTapTimeMs != null || isTrackpadMode) {
+            cancelSpacePress()
+        }
+        if (pendingFlickCrossTap != null || t9FlickPopup != null) {
+            cancelFlickCrossKeyPress()
+        }
+        if (pendingVariantTap != null || showsSecondaryMenu) {
+            cancelVariantKeyPress()
+        }
+    }
+
     fun hasPendingPress(token: Int): Boolean =
         pendingPresses.any { it.token == token }
 
@@ -2781,6 +2834,7 @@ class KeyboardController(
     private fun handleFlickLiteral(flick: String) {
         showsSecondaryMenu = false
         cancelSpaceModeFlash()
+        resetEnglishTypingState()
         if (activePanel == ToolbarPanel.CLIPBOARD || activePanel == ToolbarPanel.EMOJI) activePanel = null
         if (showsKaomoji) showsKaomoji = false
         session.insertLiteral(flick)
@@ -2897,6 +2951,9 @@ class KeyboardController(
             }
         }
         if (movedAny) {
+            if (englishMode) {
+                resetEnglishTypingState()
+            }
             feedback.cursorMoved()
         }
     }
@@ -2966,12 +3023,14 @@ class KeyboardController(
         when (action) {
             KeyAction.Kaomoji -> {
                 cancelSpaceModeFlash()
+                resetEnglishTypingState()
                 if (session.isComposing) session.space()
                 session.clearPredictions()
                 showsKaomoji = true
             }
             KeyAction.EmojiKeyboard -> {
                 cancelSpaceModeFlash()
+                resetEnglishTypingState()
                 togglePanel(ToolbarPanel.EMOJI)
                 return
             }
@@ -2981,6 +3040,7 @@ class KeyboardController(
                 if (englishMode) {
                     val out = if (mode == KeyboardMode.LETTERS && shift != ShiftState.OFF) c.uppercase() else c
                     session.insertLiteral(out)
+                    handleEnglishLiteralInserted(out)
                     if (shift == ShiftState.ONCE) shift = ShiftState.OFF
                 } else if (mode == KeyboardMode.LETTERS && !session.isComposing && shift != ShiftState.OFF && c.firstOrNull()?.isLetter() == true) {
                     session.insertLiteral(c.uppercase())
@@ -3016,6 +3076,7 @@ class KeyboardController(
             KeyAction.T9EnglishMode -> {
                 if (session.isComposing) session.space()
                 session.clearPredictions()
+                resetEnglishTypingState()
                 t9FlickPopup = null
                 pendingFlickCrossTap = null
                 shift = ShiftState.OFF
@@ -3024,6 +3085,7 @@ class KeyboardController(
             }
             KeyAction.ExitEnglishMode -> {
                 session.clearPredictions()
+                resetEnglishTypingState()
                 t9FlickPopup = null
                 pendingFlickCrossTap = null
                 shift = ShiftState.OFF
@@ -3034,6 +3096,7 @@ class KeyboardController(
                 if (isInlineDictionarySearchActive && !session.isComposing) {
                     closeDictionaryPanel()
                 } else {
+                    resetEnglishTypingState()
                     session.returnKey()
                 }
             }
@@ -3053,15 +3116,26 @@ class KeyboardController(
             KeyAction.Delete -> {
                 if (isInlineDictionarySearchActive && !session.isComposing && dictionaryQuery.isEmpty()) {
                     closeDictionaryPanel()
+                } else if (englishMode) {
+                    session.deleteBackward()
+                    handleEnglishBackspace()
                 } else {
                     session.deleteBackward()
                 }
             }
-            KeyAction.Space -> session.space()
+            KeyAction.Space -> {
+                if (englishMode) {
+                    session.space()
+                    handleEnglishSpace()
+                } else {
+                    session.space()
+                }
+            }
             KeyAction.ReturnKey -> {
                 if (isInlineDictionarySearchActive && !session.isComposing) {
                     closeDictionaryPanel()
                 } else {
+                    resetEnglishTypingState()
                     session.returnKey()
                 }
             }
@@ -3076,7 +3150,9 @@ class KeyboardController(
             is KeyAction.Mode -> mode = action.mode
             KeyAction.Spacer -> {}
         }
-        if (!session.isComposing) isCandidatePanelExpanded = false
+        if (!session.isComposing && (!englishMode || englishCandidates.isEmpty())) {
+            isCandidatePanelExpanded = false
+        }
         notifyStateChanged()
     }
 
@@ -3235,10 +3311,15 @@ class KeyboardController(
         commitPendingPresses()
         feedback.candidateSelected()
         if (showsKaomoji) {
+            resetEnglishTypingState()
             session.insertLiteral(candidate.text)
             showsKaomoji = false
             isCandidatePanelExpanded = false
             notifyStateChanged()
+            return
+        }
+        if (englishMode) {
+            selectEnglishModeCandidate(candidate)
             return
         }
         session.select(candidate)
@@ -3250,8 +3331,134 @@ class KeyboardController(
         candidateDeleteMenu = null
         showsKaomoji = false
         feedback.uiTap()
+        if (englishMode) {
+            session.cancelEnglishCompletions()
+            if (englishCandidates.isNotEmpty()) englishCandidates = emptyList()
+        }
         session.clearPredictions()
         isCandidatePanelExpanded = false
+        notifyStateChanged()
+    }
+
+    /** 宿主輸入框外部清空或游標跳轉時同步重設純英文補全緩衝。 */
+    fun resetEnglishTypingState() {
+        session.cancelEnglishCompletions()
+        englishTypingBuffer = ""
+        lastEnglishWord = ""
+        englishNextWordNeedsLeadingSpace = false
+        var changed = false
+        if (englishCandidates.isNotEmpty()) {
+            englishCandidates = emptyList()
+            changed = true
+        }
+        if (englishMode && isCandidatePanelExpanded) {
+            isCandidatePanelExpanded = false
+            changed = true
+        }
+        if (changed) notifyStateChanged()
+    }
+
+    private fun handleEnglishLiteralInserted(inserted: String) {
+        if (inserted.length != 1) {
+            resetEnglishTypingState()
+            return
+        }
+        val ch = inserted[0]
+        if (ch.code >= 128) {
+            resetEnglishTypingState()
+            return
+        }
+        val isWordChar = ch.isLetter() || ch.isDigit() || (ch == '\'' && englishTypingBuffer.isNotEmpty())
+        if (!isWordChar) {
+            resetEnglishTypingState()
+            return
+        }
+        englishTypingBuffer += ch
+        lastEnglishWord = ""
+        englishNextWordNeedsLeadingSpace = false
+        refreshEnglishCompletions()
+    }
+
+    private fun handleEnglishBackspace() {
+        if (englishTypingBuffer.isNotEmpty()) {
+            englishTypingBuffer = englishTypingBuffer.dropLast(1)
+            refreshEnglishCompletions()
+        } else {
+            resetEnglishTypingState()
+        }
+    }
+
+    private fun handleEnglishSpace() {
+        if (englishTypingBuffer.isNotEmpty()) {
+            val finished = englishTypingBuffer
+            englishTypingBuffer = ""
+            lastEnglishWord = finished
+            englishNextWordNeedsLeadingSpace = false
+            session.cancelEnglishCompletions()
+            englishCandidates = session.engine.englishNextWordPredictions(finished, limit = 8)
+            if (englishCandidates.isEmpty() && isCandidatePanelExpanded) {
+                isCandidatePanelExpanded = false
+            }
+            notifyStateChanged()
+        } else if (lastEnglishWord.isNotEmpty() && englishNextWordNeedsLeadingSpace) {
+            englishNextWordNeedsLeadingSpace = false
+        } else {
+            resetEnglishTypingState()
+        }
+    }
+
+    private fun refreshEnglishCompletions() {
+        if (!englishMode ||
+            englishTypingBuffer.isEmpty() ||
+            englishTypingBuffer.length > 24 ||
+            !englishTypingBuffer.any { it.code < 128 && it.isLetter() }
+        ) {
+            session.cancelEnglishCompletions()
+            var changed = false
+            if (englishCandidates.isNotEmpty()) {
+                englishCandidates = emptyList()
+                changed = true
+            }
+            if (isCandidatePanelExpanded) {
+                isCandidatePanelExpanded = false
+                changed = true
+            }
+            if (changed) notifyStateChanged()
+            return
+        }
+        val snapshot = englishTypingBuffer
+        session.updateEnglishCompletions(snapshot, limit = 36) { list ->
+            if (!englishMode || englishTypingBuffer != snapshot) return@updateEnglishCompletions
+            var changed = false
+            if (englishCandidates != list) {
+                englishCandidates = list
+                changed = true
+            }
+            if (list.isEmpty() && isCandidatePanelExpanded) {
+                isCandidatePanelExpanded = false
+                changed = true
+            }
+            if (changed) notifyStateChanged()
+        }
+    }
+
+    private fun selectEnglishModeCandidate(candidate: Candidate) {
+        session.cancelEnglishCompletions()
+        isCandidatePanelExpanded = false
+        if (englishTypingBuffer.isNotEmpty() || candidate.matchedInput.isNotEmpty()) {
+            val deleteCount = englishTypingBuffer.length
+            englishTypingBuffer = ""
+            session.replaceRecentLiteral(deletingCount = deleteCount, inserting = candidate.text)
+            lastEnglishWord = candidate.text
+            englishNextWordNeedsLeadingSpace = true
+            englishCandidates = session.engine.englishNextWordPredictions(candidate.text, limit = 8)
+        } else {
+            val toInsert = (if (englishNextWordNeedsLeadingSpace) " " else "") + candidate.text
+            session.insertLiteral(toInsert)
+            lastEnglishWord = candidate.text
+            englishNextWordNeedsLeadingSpace = true
+            englishCandidates = session.engine.englishNextWordPredictions(candidate.text, limit = 8)
+        }
         notifyStateChanged()
     }
 

@@ -41,14 +41,14 @@ object Wugniu {
     val devoicedCheckedCharacters: Set<String> =
         "了呢咧喏啦𧻙孽搚㩉翋菈㕇𣤊𠜖𤛊𦒆".toCodePointStrings().toSet()
 
-    private val forcedInitials: List<Pair<String, String>> = listOf(
+    internal val forcedInitials: List<Pair<String, String>> = listOf(
         "mh" to "m", "nh" to "n", "lh" to "l", "nk" to "ng", "kn" to "gn"
     )
 
     /** 成音節鼻音的陰平寫法（輸入別名，無論是否開啟聲調撳鈕皆接受）：mh = 陰平 m（姆）、nh = 陰平 n（嗯）。 */
     val yinpingNasalAliases: List<Pair<String, String>> = listOf("m" to "mh", "n" to "nh")
 
-    private val tsiedoeRules: List<Pair<String, String>> = listOf(
+    internal val tsiedoeRules: List<Pair<String, String>> = listOf(
         "tshi" to "chi", "tsi" to "ci", "si" to "shi", "zi" to "zhi"
     )
 

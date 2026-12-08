@@ -88,6 +88,9 @@ data class NaviKeyboardTheme(
     val returnKeyBottomLipColor: Color = Color.Transparent,
     val keyHighlightColor: Color = Color.Transparent,
     val keyRingOuterColor: Color = Color.Transparent,
+    val boardAuroraColors: List<Color> = emptyList(),
+    val neonRimColors: List<Color> = emptyList(),
+    val prominentReturnGradientColors: List<Color> = emptyList(),
     val keyShadowColor: Color = if (isDark) Color.Black.copy(alpha = 0.30f) else Color.Black.copy(alpha = 0.14f),
     val capsuleFill: Color = if (isDark) Color(0xFF2F343F) else Color(0xFFD8E0EC),
     val capsuleBorderColor: Color = Color.Transparent,
@@ -230,6 +233,76 @@ data class NaviKeyboardTheme(
                         variantMenuSelectedFill = pressed
                     )
                 }
+
+                KeyboardSkinID.HANUKKAH -> {
+                    val bg = if (isDark) Color(0xFF0E132A) else Color(0xFFE5ECF9)
+                    val charKey = if (isDark) Color(0xFF1A2346) else Color(0xFFFCFDFF)
+                    val funcKey = if (isDark) Color(0xFF151C39) else Color(0xFFD8E3F6)
+                    val pressed = if (isDark) Color(0xFF344B8A) else Color(0xFFB5D0F6)
+                    val border = if (isDark) Color(0xFF3F6BBD).copy(alpha = 0.68f) else Color(0xFFACC3E8)
+                    val lip = if (isDark) Color(0xFF0B0F22) else Color(0xFFB5C8E9)
+                    val ink = if (isDark) Color(0xFFEDF3FE) else Color(0xFF182A5B)
+                    val subInk = if (isDark) Color(0xFFBAD1F5) else Color(0xFF334F8F)
+                    val toolbarTint = if (isDark) Color(0xFFA3CCFA) else Color(0xFF2752AB)
+                    val shamashTop = if (isDark) Color(0xFFDBA638) else Color(0xFFDAA22F)
+                    val shamashBottom = if (isDark) Color(0xFFB87A25) else Color(0xFFB6791D)
+                    val shamashFlat = if (isDark) Color(0xFFC78F2E) else Color(0xFFC88E24)
+                    val shamashPressed = if (isDark) Color(0xFF96651C) else Color(0xFF996316)
+                    val shamashLip = if (isDark) Color(0xFF754D14) else Color(0xFF855513)
+                    val shamashInk = Color(0xFFFEFBF5)
+                    val aurora = listOf(
+                        if (isDark) Color(0xFF1F75F5).copy(alpha = 0.22f) else Color(0xFF2470EB).copy(alpha = 0.14f),
+                        if (isDark) Color(0xFF5238B8).copy(alpha = 0.18f) else Color(0xFF5C47D1).copy(alpha = 0.10f),
+                        if (isDark) Color(0xFFF5BD42).copy(alpha = 0.16f) else Color(0xFFEBB847).copy(alpha = 0.14f)
+                    )
+                    val rimColors = listOf(
+                        if (isDark) Color(0xFF61ADFF).copy(alpha = 0.55f) else Color(0xFF598FEB).copy(alpha = 0.55f),
+                        if (isDark) Color(0xFF6B5CD1).copy(alpha = 0.45f) else Color(0xFF94ADE6).copy(alpha = 0.45f),
+                        if (isDark) Color(0xFFE0B85C).copy(alpha = 0.42f) else Color(0xFFD9BA70).copy(alpha = 0.45f)
+                    )
+                    val capFill = if (isDark) Color(0xFF253462) else Color(0xFFDAE6F9)
+                    val capBorder = if (isDark) Color(0xFFE6B84D).copy(alpha = 0.72f) else Color(0xFFC7A657).copy(alpha = 0.75f)
+                    val candInk = if (isDark) Color(0xFFF9D574) else Color(0xFF1B46A3)
+                    NaviKeyboardTheme(
+                        skin = skin,
+                        dimensions = dims,
+                        fontFamily = FontFamily.SansSerif,
+                        characterFontWeight = FontWeight.Medium,
+                        isDark = isDark,
+                        keyboardBackground = bg,
+                        characterKeyFill = charKey,
+                        functionKeyFill = funcKey,
+                        activeFunctionKeyFill = capFill,
+                        activeFunctionTextColor = candInk,
+                        pressedKeyFill = pressed,
+                        returnKeyFill = shamashFlat,
+                        returnKeyPressedFill = shamashPressed,
+                        returnKeyTextColor = shamashInk,
+                        prominentReturnKeyFill = shamashFlat,
+                        prominentReturnKeyPressedFill = shamashPressed,
+                        prominentReturnKeyTextColor = shamashInk,
+                        keyBorderColor = border,
+                        keyBottomLipColor = lip,
+                        returnKeyBottomLipColor = shamashLip,
+                        boardAuroraColors = aurora,
+                        neonRimColors = rimColors,
+                        prominentReturnGradientColors = listOf(shamashTop, shamashBottom),
+                        capsuleFill = capFill,
+                        capsuleBorderColor = capBorder,
+                        primaryCandidateFill = capFill,
+                        primaryCandidateBorderColor = capBorder,
+                        primaryCandidateTextColor = candInk,
+                        toolbarTintColor = toolbarTint,
+                        primaryTextColor = ink,
+                        functionTextColor = subInk,
+                        secondaryTextColor = subInk,
+                        tertiaryTextColor = subInk.copy(alpha = 0.72f),
+                        accentTextColor = shamashFlat,
+                        separatorColor = border.copy(alpha = 0.65f),
+                        variantMenuFill = if (isDark) Color(0xFF1B2446) else Color(0xFFFCFDFF),
+                        variantMenuSelectedFill = if (isDark) Color(0xFF32467C) else Color(0xFFD5E3F9)
+                    )
+                }
             }
         }
     }
@@ -248,7 +321,7 @@ fun resolveNaviKeyboardTheme(
     val context = LocalContext.current
     val fallbackFont = when (skin) {
         KeyboardSkinID.TANAKH -> NaviFonts.serif(context)
-        KeyboardSkinID.SYSTEM -> NaviFonts.sansSerif(context)
+        KeyboardSkinID.SYSTEM, KeyboardSkinID.HANUKKAH -> NaviFonts.sansSerif(context)
     }
     if (skin != KeyboardSkinID.SYSTEM) {
         return NaviKeyboardTheme

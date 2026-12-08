@@ -28,6 +28,7 @@ val cliRuntimeOnly by configurations.getting {
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // 僅供 JVM 編譯期、單元測試與獨立 CLI 使用；Android 端由 AndroidSQLiteDatabase 實作，絕不打包桌面 .dll/.dylib
     compileOnly("org.xerial:sqlite-jdbc:3.46.1.0")

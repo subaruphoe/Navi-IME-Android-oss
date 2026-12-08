@@ -1,11 +1,12 @@
 package org.noadiah.navi.open.core
 
 /**
- * 鍵盤皮膚識別碼（開源版內建 `SYSTEM` 系統原生與品牌代表色 `TANAKH` 塔納赫兩款純向量皮膚）。
+ * 鍵盤皮膚識別碼（開源版內建 `SYSTEM` 系統原生、`TANAKH` 塔納赫與 `HANUKKAH` 光明節三款免費純向量皮膚）。
  */
 enum class KeyboardSkinID(val rawValue: String) {
     SYSTEM("system"),
-    TANAKH("tanakh");
+    TANAKH("tanakh"),
+    HANUKKAH("hanukkah");
 
     val id: String get() = rawValue
 
@@ -13,6 +14,7 @@ enum class KeyboardSkinID(val rawValue: String) {
         get() = when (this) {
             SYSTEM -> "系統原生"
             TANAKH -> "塔納赫"
+            HANUKKAH -> "光明節"
         }
 
     fun title(script: ScriptOutput): String = NaviI18n.text(title, script)
@@ -21,6 +23,7 @@ enum class KeyboardSkinID(val rawValue: String) {
         get() = when (this) {
             SYSTEM -> "跟牢 Material You 系統配色，乾淨清爽。"
             TANAKH -> "素雅古卷羊皮紙，配書卷襯線搭朱砂印章。"
+            HANUKKAH -> "聖殿藍釉搭 Na Nach 幾何光環，配九燈燭火微光。"
         }
 
     fun subtitle(script: ScriptOutput): String = NaviI18n.text(subtitle, script)

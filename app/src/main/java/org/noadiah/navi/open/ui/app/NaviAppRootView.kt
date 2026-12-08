@@ -119,9 +119,17 @@ fun NaviAppRootView(
     // 0 = 設定（預設），1 = 詞庫
     var selectedTab by remember { mutableIntStateOf(0) }
     var settingsRevision by remember { mutableIntStateOf(0) }
+    var openVoiceSettingsTrigger by remember { mutableIntStateOf(0) }
     var isReplayingOnboarding by remember { mutableStateOf(false) }
 
     fun consumePendingNavigation() {
+        if (store.getBoolean(NaviSettingsKey.openVoiceSettingsRequested, false)) {
+            store.setBoolean(NaviSettingsKey.openVoiceSettingsRequested, false)
+            isReplayingOnboarding = false
+            onboardingRoute = OnboardingRoute.MAIN
+            selectedTab = 0
+            openVoiceSettingsTrigger += 1
+        }
         if (store.getBoolean(NaviSettingsKey.openSettingsRequested, false)) {
             store.setBoolean(NaviSettingsKey.openSettingsRequested, false)
             isReplayingOnboarding = false
@@ -138,6 +146,11 @@ fun NaviAppRootView(
             isReplayingOnboarding = false
             onboardingRoute = OnboardingRoute.MAIN
             when (deepLinkHost?.lowercase()) {
+                "voice" -> {
+                    store.setBoolean(NaviSettingsKey.openVoiceSettingsRequested, false)
+                    selectedTab = 0
+                    openVoiceSettingsTrigger += 1
+                }
                 "dict", "lexicon" -> {
                     selectedTab = 1
                 }
@@ -243,6 +256,7 @@ fun NaviAppRootView(
                             script = uiScript,
                             outputScript = outputScript,
                             settingsRevision = settingsRevision,
+                            openVoiceSettingsTrigger = openVoiceSettingsTrigger,
                             onScriptChange = { newUiScript ->
                                 uiScript = newUiScript
                                 settingsRevision += 1
